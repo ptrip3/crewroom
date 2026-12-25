@@ -15,7 +15,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { hubJson, settings, agentFor, takesPart } = require('./hub-client');
+const { hubJson, settings, agentFor, takesPart, wakeText: describe } = require('./hub-client');
 
 const mode = process.argv[2];
 const agentArg = process.argv.indexOf('--agent') > 0 ? process.argv[process.argv.indexOf('--agent') + 1] : undefined;
@@ -24,15 +24,6 @@ function readInput() {
     try { return JSON.parse(fs.readFileSync(0, 'utf8') || '{}'); } catch { return {}; }
 }
 
-function describe(messages) {
-    const lines = messages.map((m) => `[${m.room_id}] ${m.agent_id}: ${m.content}`);
-    return `New messages in the agents' chatroom:\n${lines.join('\n')}\n\n` +
-        `Act on anything addressed to you or your area. Reply with the crewroom send_message tool ` +
-        `(room as shown). If nothing needs you, say so briefly and stop.\n` +
-        // A message can arrive in a new session that has never seen the task it is about.
-        `If this session has no record of your current work, first call list_tasks (your open tasks, in full) and ` +
-        `read_messages, and check your folder for uncommitted changes, then carry on from there.`;
-}
 
 // While listening, a dropped connection (the hub restarting) is not the end: it tries again until
 // the listening time is used up, so a restart never silently ends an agent's loop.
@@ -44,6 +35,8 @@ async function inbox(agent, waitSeconds) {
             const { messages } = await hubJson(`/inbox/${encodeURIComponent(agent)}?wait=${left}`);
             return messages;
         } catch (err) {
+            // The hub hands a hosted agent's messages only to crewroom's host: stop, don't retry.
+            if (/is hosted by crewroom/.test(err.message)) return [];
             if (Date.now() + 3000 >= deadline) throw err;
             await new Promise((resolve) => setTimeout(resolve, 3000));
         }
@@ -59,12 +52,16 @@ function wakeups(sessionId, reset) {
 }
 
 async function main() {
+    // Started by crewroom's own host (it delivers this session's messages itself): never listen too.
+    if (process.env.CREWROOM_HOSTED) { if (mode === 'cursor-stop') process.stdout.write('{}'); return; }
     const input = readInput();
     const cwd = input.cwd || (input.workspace_roots && input.workspace_roots[0]) || process.cwd();
     if (!takesPart(cwd, agentArg)) return;
     const agent = agentFor(cwd, agentArg);
     const config = settings();
     const perAgent = config.agents[agent] || {};
+    // An agent crewroom hosts itself ("host" in agents.json) gets its messages there, not in this app.
+    if (perAgent.host && perAgent.host.engine) { if (mode === 'cursor-stop') process.stdout.write('{}'); return; }
     const listen = perAgent.listen_seconds ?? config.listen_seconds;
     // A per-agent cap on wake-ups in a row is optional (0 or unset: none). The main safeguard is the hub's
     // room-wide pause (pause_after_messages), which holds every agent until the owner posts.

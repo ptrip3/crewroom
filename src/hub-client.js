@@ -63,4 +63,16 @@ function takesPart(cwd, explicit) {
     return settings().roots.some((root) => here.startsWith(path.resolve(root).toLowerCase()));
 }
 
-module.exports = { APP, ROOT, DATA, HUB, ensureHub, hubJson, settings, agentFor, takesPart };
+// The text a woken agent receives: the new messages and what to do with them. Shared by the app hooks
+// (inbox-hook.js) and crewroom's own host (host.js), so an agent reads the same thing either way.
+function wakeText(messages) {
+    const lines = messages.map((m) => `[${m.room_id}] ${m.agent_id}: ${m.content}`);
+    return `New messages in the agents' chatroom:\n${lines.join('\n')}\n\n` +
+        `Act on anything addressed to you or your area. Reply with the crewroom send_message tool ` +
+        `(room as shown). If nothing needs you, say so briefly and stop.\n` +
+        // A message can arrive in a new session that has never seen the task it is about.
+        `If this session has no record of your current work, first call list_tasks (your open tasks, in full) and ` +
+        `read_messages, and check your folder for uncommitted changes, then carry on from there.`;
+}
+
+module.exports = { APP, ROOT, DATA, HUB, PORT, ensureHub, hubJson, settings, agentFor, takesPart, wakeText };
