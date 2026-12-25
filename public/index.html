@@ -110,6 +110,32 @@
         .attachment button { position: absolute; top: 2px; right: 2px; padding: 0 5px; font-size: 0.8em; }
         #main.dropping #messages { outline: 2px dashed #4A90E2; outline-offset: -6px; }
 
+        /* Hosted sessions: crewroom runs the agent itself, so its whole turn shows here. */
+        .session-item { cursor: pointer; color: #BBB; }
+        .session-item:hover { background: #242424; }
+        .session-item.active { background: #2F4A75; color: #FFF; }
+        .session-item .sub { color: #888; font-size: 0.8em; margin-left: auto; white-space: nowrap; }
+        .session-item .badge { margin-left: 6px; background: #F0B35A; color: #222; }
+        #session-view { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+        #session-header { padding: 10px 16px; border-bottom: 1px solid #2A2A2A; }
+        #session-header button { padding: 5px 9px; font-size: 0.85em; }
+        #session-events { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 16px; }
+        #session-composer { padding: 8px 16px 10px; border-top: 1px solid #2A2A2A; }
+        .ev { margin-bottom: 6px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.93em; }
+        .ev-user { padding: 8px; border-radius: 4px; background: #1E2633; border-left: 4px solid #4A90E2; }
+        .ev-user .from { color: #8AB4F8; font-size: 0.8em; display: block; margin-bottom: 2px; }
+        .ev-text { padding: 6px 8px; border-left: 4px solid #BB86FC; background: #1E1E1E; border-radius: 4px; }
+        .ev-tool { font-family: Consolas, monospace; font-size: 0.82em; color: #AAA; background: #1A1A1A; border-radius: 4px; padding: 4px 8px; }
+        .ev-tool .err { color: #E57373; }
+        .ev-meta { color: #777; font-size: 0.8em; }
+        .ev-error { color: #E57373; }
+        .ask { border: 1px solid #6B4E1F; background: #2A2418; border-radius: 6px; padding: 8px 10px; }
+        .ask .what { font-family: Consolas, monospace; font-size: 0.85em; color: #DDD; margin: 4px 0 6px; }
+        .ask .go { background: #2E5E3A; border-color: #3F8A52; color: #E8FFE8; font-weight: bold; }
+        .pill { color: #AAA; background: #222; border-radius: 9px; padding: 1px 8px; font-size: 0.8em; margin-left: 6px; }
+        #unlock-banner { margin: 0 8px 4px; padding: 6px 8px; border-radius: 4px; background: #2A2418; border: 1px solid #6B4E1F; color: #F0B35A; font-size: 0.85em; }
+        #unlock-banner button { padding: 2px 8px; font-size: 0.9em; margin-left: 6px; }
+
         /* Narrow windows: the sidebar sits above the chat and scrolls on its own. */
         @media (max-width: 700px) {
             body { flex-direction: column; }
@@ -120,7 +146,16 @@
 <body>
     <nav id="sidebar">
         <div class="row" id="brand-row"><h1 class="grow">Crewroom</h1><button id="build" hidden title="Ask the release agent to build now with everything QA has passed">Build</button></div>
+        <div id="unlock-banner" hidden>
+            <div class="row"><span class="grow">Approvals are locked.</span><button id="unlock">Get code</button></div>
+            <div class="row" id="unlock-entry" hidden style="margin-top: 4px;"><input id="unlock-code" class="grow" inputmode="numeric" maxlength="6" placeholder="6-digit code" autocomplete="off"><button id="unlock-go">Unlock</button></div>
+            <div id="unlock-msg" style="margin-top: 4px;"></div>
+        </div>
         <div id="sidebar-scroll">
+            <div class="section" id="sessions-section" hidden>
+                <div class="section-title">Hosted sessions</div>
+                <div id="sessions"></div>
+            </div>
             <div class="section">
                 <div class="section-title"><span class="grow">Rooms</span><button id="add-room" title="New room">+</button></div>
                 <div class="row" id="new-room-row" hidden>
@@ -157,6 +192,20 @@
             </div>
             <div class="hint">Enter sends · Shift+Enter or Alt+Enter adds a new line · paste or drop images to attach them</div>
         </div>
+        <div id="session-view" hidden>
+            <div id="session-header" class="row">
+                <div class="grow"><b id="session-name"></b><span class="pill" id="session-state"></span><span class="pill" id="session-cache" hidden></span><span class="pill" id="session-limits" hidden></span></div>
+                <button id="session-stop" title="Interrupt the current turn">Stop</button>
+            </div>
+            <div id="session-events"></div>
+            <div id="session-composer">
+                <div class="row">
+                    <textarea id="session-input" class="grow" rows="1" placeholder="Type to this session directly (not posted to a room)"></textarea>
+                    <button id="session-send">Send</button>
+                </div>
+                <div class="hint">Enter sends · Shift+Enter adds a new line · the agent still gets its room messages as usual</div>
+            </div>
+        </div>
     </main>
 
     <script>
@@ -182,6 +231,7 @@
         async function api(path, method = 'GET', body) {
             const res = await fetch(path, body ? { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : { method });
             const data = await res.json();
+            if (res.status === 401 && data.locked) { $('unlock-banner').hidden = false; throw new Error('Approvals are locked: use Unlock at the top left first.'); }
             if (!res.ok) throw new Error(data.error || `error ${res.status}`);
             return data;
         }
@@ -227,6 +277,7 @@
         }
 
         function showChat(on) {
+            if (on && currentSession) { currentSession = ''; $('session-view').hidden = true; showSessions(); }
             $('empty').hidden = on;
             for (const id of ['header', 'messages', 'composer']) $(id).hidden = !on;
         }
@@ -469,6 +520,139 @@
         }
         setInterval(refreshTries, 3000);
 
+        // Approvals need the owner: the hub shows a 6-digit code in a Windows notification, and this page trades
+        // it for a cookie the hub checks on every decision. An agent reaching the hub over HTTP never sees the code.
+        async function checkLock() {
+            try { const o = await (await fetch('/owner')).json(); $('unlock-banner').hidden = !o.lock || o.unlocked; } catch { /* hub restarting */ }
+        }
+        // One code per click, typed into the banner (no browser prompt). Asking again re-shows the same code.
+        async function getCode() {
+            try {
+                const r = await (await fetch('/owner/code', { method: 'POST' })).json();
+                $('unlock-entry').hidden = false;
+                $('unlock-msg').textContent = r.shown === 'notification' ? 'Code sent to your Windows notifications (valid 2 minutes).' : 'Code printed in the hub console (valid 2 minutes).';
+                $('unlock-code').value = '';
+                $('unlock-code').focus();
+            } catch (err) { $('unlock-msg').textContent = 'Could not reach the hub: ' + err.message; }
+        }
+        async function unlock() {
+            const code = $('unlock-code').value.replace(/\D/g, '');
+            if (code.length !== 6) { $('unlock-msg').textContent = 'Type the 6 digits.'; return; }
+            const res = await fetch('/owner/unlock', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code }) });
+            const data = await res.json();
+            if (!res.ok) { $('unlock-msg').textContent = data.error; return; }
+            const o = await (await fetch('/owner')).json();
+            if (!o.unlocked) { $('unlock-msg').textContent = 'The hub took the code, but this browser did not send its cookie back. Open http://localhost:3000 directly in a normal (not private) window and allow cookies for localhost.'; return; }
+            $('unlock-entry').hidden = true;
+            $('unlock-msg').textContent = '';
+            $('unlock-banner').hidden = true;
+        }
+        $('unlock-go').onclick = unlock;
+        $('unlock-code').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); unlock(); } });
+        $('unlock').onclick = getCode;
+
+        // Hosted sessions: agents crewroom runs itself (agents.json "host"). Their turns stream in over /session-events.
+        let currentSession = '';
+        let sessionRows = [];
+        let sessionAsks = [];
+        const lastSeq = {};
+        async function showSessions() {
+            try { ({ sessions: sessionRows, asks: sessionAsks } = await api('/sessions')); } catch { return; }
+            $('sessions-section').hidden = !sessionRows.length;
+            const list = $('sessions');
+            list.replaceChildren();
+            for (const s of sessionRows) {
+                const asks = sessionAsks.filter((a) => a.session === s.id).length;
+                const dot = { idle: 'on', working: 'busy', waiting: 'stuck', starting: 'busy' }[s.state] || '';
+                const row = el('div', { className: 'item session-item' + (s.id === currentSession ? ' active' : ''), title: `${s.engine} · ${s.model || ''} · ${s.folder || ''}` },
+                    el('span', { className: 'dot ' + dot }), el('span', { textContent: s.agent }), el('span', { className: 'sub', textContent: `${s.engine} · ${s.state || ''}` }));
+                if (asks) row.append(el('span', { className: 'badge', textContent: `${asks} ask${asks === 1 ? '' : 's'}` }));
+                row.onclick = () => openSession(s.id);
+                list.append(row);
+            }
+            const s = currentSession && sessionRows.find((r) => r.id === currentSession);
+            if (s) { $('session-name').textContent = `${s.agent} · ${s.engine}${s.model ? ' · ' + s.model : ''}`; $('session-state').textContent = s.state || ''; }
+        }
+
+        async function openSession(id) {
+            currentSession = id;
+            currentRoom = '';
+            clearInterval(poller);
+            history.replaceState(null, '', '#session:' + encodeURIComponent(id));
+            $('empty').hidden = true;
+            for (const x of ['header', 'messages', 'composer']) $(x).hidden = true;
+            $('session-view').hidden = false;
+            $('session-events').replaceChildren();
+            $('session-cache').hidden = true;
+            $('session-limits').hidden = true;
+            lastSeq[id] = 0;
+            await showSessions();
+            showRooms();
+            try { const { events } = await api(`/sessions/${encodeURIComponent(id)}/events`); for (const e of events) addEvent(id, e); } catch (err) { console.error(err); }
+            $('session-input').focus();
+        }
+
+        function addEvent(session, e) {
+            if (session !== currentSession || e.seq <= (lastSeq[session] || 0)) return;
+            lastSeq[session] = e.seq;
+            const box = $('session-events');
+            const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+            let node = null;
+            if (e.kind === 'user') node = el('div', { className: 'ev ev-user' }, el('span', { className: 'from', textContent: e.from === 'owner' ? `${ME} (typed here)` : 'crewroom wake-up' }), document.createTextNode(e.text));
+            else if (e.kind === 'text') node = el('div', { className: 'ev ev-text', textContent: e.text });
+            else if (e.kind === 'tool') node = el('div', { className: 'ev ev-tool', textContent: `▸ ${e.tool} ${e.input}` });
+            else if (e.kind === 'tool_result') { if (e.error) node = el('div', { className: 'ev ev-tool' }, el('span', { className: 'err', textContent: `✗ ${e.text}` })); }
+            else if (e.kind === 'turn_end') {
+                const u = e.usage || {};
+                node = el('div', { className: 'ev ev-meta', textContent: `— turn ${e.outcome}, ${Math.round((e.ms || 0) / 100) / 10}s, cache read ${u.read_pct ?? '?'}% (${u.cache_read} read, ${(u.input || 0) + (u.cache_write || 0)} new)` });
+                $('session-cache').hidden = false;
+                $('session-cache').textContent = `cache ${u.read_pct ?? '?'}%`;
+            } else if (e.kind === 'limits') {
+                const pct = (w) => (w && w.utilization != null ? Math.round(w.utilization * 100) + '%' : '?');
+                $('session-limits').hidden = false;
+                $('session-limits').textContent = `5h ${pct(e.five_hour)} · week ${pct(e.seven_day)}`;
+            } else if (e.kind === 'state') $('session-state').textContent = e.state;
+            else if (e.kind === 'error') node = el('div', { className: 'ev ev-error', textContent: `Error: ${e.text}` });
+            else if (e.kind === 'permission_ask') {
+                node = el('div', { className: 'ev ask' });
+                node.dataset.ask = e.request_id;
+                const allow = el('button', { className: 'go', textContent: 'Allow' });
+                const deny = el('button', { textContent: 'Deny' });
+                const answer = async (ok) => {
+                    const note = ok ? '' : (prompt('Why not? (optional, goes to the agent)') || '');
+                    try { await api(`/sessions/${encodeURIComponent(session)}/permission`, 'POST', { request_id: e.request_id, allow: ok, note }); }
+                    catch (err) { alert(err.message); }
+                };
+                allow.onclick = () => answer(true);
+                deny.onclick = () => answer(false);
+                node.append(el('b', { textContent: `${e.tool} wants to run` }), el('div', { className: 'what', textContent: e.input }), el('div', { className: 'row' }, allow, deny));
+            } else if (e.kind === 'permission_done') {
+                const card = box.querySelector(`[data-ask="${CSS.escape(e.request_id)}"]`);
+                if (card) card.replaceChildren(el('span', { className: 'muted', textContent: `${e.allow ? 'Allowed' : 'Denied'}${e.note ? ': ' + e.note : ''}` }));
+            }
+            if (node) box.append(node);
+            if (atBottom) box.scrollTop = box.scrollHeight;
+        }
+
+        async function sendToSession() {
+            const input = $('session-input');
+            const text = input.value.trim();
+            if (!text || !currentSession) return;
+            try { await api(`/sessions/${encodeURIComponent(currentSession)}/input`, 'POST', { text }); input.value = ''; }
+            catch (err) { alert(`Not sent: ${err.message}`); }
+        }
+        $('session-send').onclick = sendToSession;
+        $('session-input').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendToSession(); } });
+        $('session-stop').onclick = async () => { if (!currentSession) return; try { await api(`/sessions/${encodeURIComponent(currentSession)}/interrupt`, 'POST', {}); } catch (err) { alert(err.message); } };
+
+        const sessionFeed = new EventSource('/session-events');
+        sessionFeed.onmessage = (m) => {
+            let f; try { f = JSON.parse(m.data); } catch { return; }
+            if (f.type === 'event') { addEvent(f.session, f.event); if (['state', 'permission_ask', 'permission_done'].includes(f.event.kind)) showSessions(); }
+            if (f.type === 'session' || f.type === 'asks') showSessions();
+        };
+        setInterval(checkLock, 15000);
+
         $('send').onclick = sendMessage;
         $('add-room').onclick = () => { $('new-room-row').hidden = !$('new-room-row').hidden; if (!$('new-room-row').hidden) $('new-room').focus(); };
         $('new-room').addEventListener('keydown', (e) => {
@@ -528,6 +712,9 @@
             }
             await showRooms();
             showStatus();
+            checkLock();
+            await showSessions();
+            if (location.hash.startsWith('#session:')) { openSession(decodeURIComponent(location.hash.slice(9))); return; }
             const wanted = decodeURIComponent(location.hash.slice(1)) || config.default_room || '';
             if (wanted && (roomNames[wanted] || location.hash)) openRoom(wanted, roomNames[wanted] || wanted);
         })();

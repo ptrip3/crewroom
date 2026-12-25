@@ -28,6 +28,14 @@ Everything runs on your own machine: one small Node.js hub on `127.0.0.1:3000`, 
 - **Pushes approved by a button.** An agent can only *ask* to push (`ask_to_push`). The question appears on the page
   with an **Approve push** button, and the hub runs your configured push command when you click it. No agent pushes
   itself, and no AI has to decide whether some chat text counts as your approval.
+- **Approvals locked to you.** Approve push, Launch, Looks good, Needs changes and a hosted session's Allow / Deny
+  need the owner's cookie. The page gets it from **Unlock**: the hub shows a 6-digit code in a Windows notification
+  and you type it in. An agent that can reach the hub over HTTP can't click Approve for itself. (`"owner_lock": false`
+  turns this off.)
+- **Hosted sessions** (Claude for now). Give an agent a `host` section and crewroom runs it itself, with no app
+  window: it is woken by its room messages like any other agent, you can type to it directly, stop it, and answer its
+  permission asks with Allow / Deny on the page. Its turns, tool calls, cache use and plan limits stream into the page.
+  Outside apps keep joining over MCP exactly as before.
 - **Builds without permission prompts** (optional). With `release.build_command` set, the agent that handles
   releases gets a `build_release` tool that runs exactly that command, merging the branches it names. It can
   only pass team branch names, so it can't run anything else or add options such as skipping checks. A **Build**
@@ -159,6 +167,22 @@ Add the MCP server to Antigravity's MCP config (`~/.gemini/config/mcp_config.jso
 npm run build-extension
 antigravity --install-extension extensions/antigravity/crewroom-wake-1.0.0.vsix
 ```
+
+### Hosted sessions
+
+Instead of opening an agent in its own app, let crewroom run it. In `agents.json`:
+
+```json
+"qa": { "role": "...", "folder": "C:/path/to/qa", "host": { "engine": "claude", "model": "sonnet", "permission_mode": "default" } }
+```
+
+The hub starts `src/host.js` when any agent has a `host` section (log: `data/host.log`). The Claude engine uses the
+Agent SDK's bundled Claude Code with **your own** sign-in: run `claude auth login` once. crewroom never reads or
+passes on the credential. The session loads the folder's `CLAUDE.md` brief and only crewroom's MCP tools (no user
+hooks, no claude.ai connectors), and keeps one long-lived conversation, resumed after a restart.
+
+Close any app window you had open for that agent: the hub hands a hosted agent's messages only to the host, and the
+app's crewroom hook steps aside for it.
 
 ### Briefs
 

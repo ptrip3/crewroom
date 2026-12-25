@@ -7,6 +7,7 @@ const { spawn } = require('child_process');
 const express = require('express');
 const sqlite3 = require('sqlite3').verbose();
 const { v4: uuidv4 } = require('uuid');
+const crypto = require('crypto');
 const { settings, APP, DATA } = require('./hub-client');
 
 const PORT = Number(process.env.CREWROOM_PORT) || 3000;
@@ -31,6 +32,9 @@ db.serialize(() => {
     // Builds a developer asked the owner to try before committing (see POST /try).
     db.run(`CREATE TABLE IF NOT EXISTS tries (id INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT NOT NULL, message_id INTEGER, room_id TEXT,
         program TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', created DATETIME DEFAULT CURRENT_TIMESTAMP)`);
+    // Agent sessions crewroom hosts itself (host.js): one row per session, the engine's own id for resuming it.
+    db.run(`CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, agent TEXT NOT NULL, engine TEXT NOT NULL, engine_ref TEXT,
+        folder TEXT, model TEXT, state TEXT, created DATETIME DEFAULT CURRENT_TIMESTAMP, updated DATETIME DEFAULT CURRENT_TIMESTAMP)`);
 });
 const all = (sql, args) => new Promise((resolve, reject) => db.all(sql, args, (err, rows) => (err ? reject(err) : resolve(rows))));
 const get = (sql, args) => new Promise((resolve, reject) => db.get(sql, args, (err, row) => (err ? reject(err) : resolve(row))));
@@ -38,6 +42,61 @@ const run = (sql, args) => new Promise((resolve, reject) => db.run(sql, args, fu
 
 const app = express();
 app.use(express.json());
+
+// Only this machine's own pages and tools: a request must name the hub's own address (so a web page
+// that rebinds a DNS name to 127.0.0.1 is refused), and a browser request that changes something must
+// come from the hub's own page. Agents' bridges and hooks send no Origin and pass.
+const PORT_STR = String(Number(process.env.CREWROOM_PORT) || 3000);
+const OWN_HOSTS = new Set([`127.0.0.1:${PORT_STR}`, `localhost:${PORT_STR}`]);
+app.use((req, res, next) => {
+    if (!OWN_HOSTS.has(String(req.headers.host || '').toLowerCase())) return res.status(403).json({ error: 'wrong host' });
+    const origin = req.headers.origin;
+    if (req.method !== 'GET' && req.method !== 'HEAD' && origin && !OWN_HOSTS.has(origin.replace(/^https?:\/\//, '').toLowerCase())) {
+        return res.status(403).json({ error: 'requests from other sites are refused' });
+    }
+    next();
+});
+
+// Decisions (push, try, a hosted session's permission asks and input) are made by the owner on the page,
+// never by an agent. The hub makes a random owner token at start and keeps it in memory only. The page gets it
+// as a cookie by entering a 6-digit code that the hub shows in a Windows notification, so an agent that can
+// reach the hub over HTTP still can't click Approve for itself. ("owner_lock": false in agents.json turns
+// this off.) Anything running as the same Windows user could still read the browser's cookies; this stops
+// the easy path, it is not a sandbox.
+const OWNER_TOKEN = crypto.randomBytes(32).toString('hex');
+let unlockCode = null;
+const ownerLock = () => settings().owner_lock !== false;
+const ownerCookie = (req) => (/(?:^|;\s*)crewroom_owner=([a-f0-9]{64})/.exec(req.headers.cookie || '') || [])[1];
+const isOwner = (req) => !ownerLock() || ownerCookie(req) === OWNER_TOKEN;
+function requireOwner(req, res, next) {
+    if (isOwner(req)) return next();
+    hubLog(`owner check refused ${req.method} ${req.path}: ${ownerCookie(req) ? 'cookie sent but stale (hub restarted since unlock?)' : 'no cookie sent'}`);
+    res.status(401).json({ error: 'Decisions are locked. Use Unlock on the page and enter the code from the notification.', locked: true });
+}
+app.get('/owner', (req, res) => res.json({ lock: ownerLock(), unlocked: isOwner(req) }));
+app.post('/owner/code', (req, res) => {
+    if (!ownerLock()) return res.json({ shown: 'none' });
+    // One code at a time, reused while it is valid: asking again shows the same code instead of voiding it.
+    if (!unlockCode || Date.now() - unlockCode.at > 2 * 60 * 1000) unlockCode = { code: String(crypto.randomInt(0, 1000000)).padStart(6, '0'), at: Date.now(), tries: 0 };
+    const shown = toast('Crewroom unlock code', `${unlockCode.code}  (valid for 2 minutes)`);
+    if (!shown) console.error(`Crewroom unlock code: ${unlockCode.code}`);
+    res.json({ shown: shown ? 'notification' : 'hub console' });
+});
+app.post('/owner/unlock', (req, res) => {
+    const code = String((req.body || {}).code || '').trim();
+    if (!unlockCode || Date.now() - unlockCode.at > 2 * 60 * 1000) { unlockCode = null; return res.status(409).json({ error: 'no code is waiting; ask for a new one' }); }
+    unlockCode.tries++;
+    const ok = code.length === 6 && crypto.timingSafeEqual(Buffer.from(code), Buffer.from(unlockCode.code));
+    if (!ok) {
+        hubLog(`unlock: wrong code (try ${unlockCode.tries} of 5)`);
+        if (unlockCode.tries >= 5) unlockCode = null;
+        return res.status(403).json({ error: unlockCode ? 'wrong code' : 'wrong code 5 times; ask for a new one' });
+    }
+    unlockCode = null;
+    hubLog(`unlock: code accepted, cookie set (page host ${req.headers.host})`);
+    res.set('Set-Cookie', `crewroom_owner=${OWNER_TOKEN}; HttpOnly; SameSite=Strict; Path=/`);
+    res.json({ unlocked: true });
+});
 app.use(express.static(path.join(APP, 'public')));
 
 // Images pasted or dropped on the page. Each is saved once under data/uploads and the message refers to
@@ -75,7 +134,14 @@ function hubLog(line) {
 }
 
 function notifyDesktop(message) {
-    if (process.platform !== 'win32' || people().includes(message.agent_id) || process.env.CREWROOM_TOASTS === 'off') return;
+    if (people().includes(message.agent_id)) return;
+    const body = message.content.length > 200 ? message.content.slice(0, 197) + '...' : message.content;
+    toast(`${message.agent_id} in ${message.room_id}`, body);
+}
+
+// Shows a Windows notification; false where there is none (another OS, or CREWROOM_TOASTS=off).
+function toast(title, body) {
+    if (process.platform !== 'win32' || process.env.CREWROOM_TOASTS === 'off') return false;
     const script = `
 $ErrorActionPreference = 'Stop'
 [void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
@@ -85,15 +151,15 @@ $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
 $xml.LoadXml("<toast><visual><binding template='ToastGeneric'><text>$($e::Escape($env:IM_TITLE))</text><text>$($e::Escape($env:IM_BODY))</text></binding></visual></toast>")
 $app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe'
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($app).Show([Windows.UI.Notifications.ToastNotification]::new($xml))`;
-    const body = message.content.length > 200 ? message.content.slice(0, 197) + '...' : message.content;
     const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', script], {
-        env: { ...process.env, IM_TITLE: `${message.agent_id} in ${message.room_id}`, IM_BODY: body }, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true,
+        env: { ...process.env, IM_TITLE: title, IM_BODY: body }, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true,
     });
     // The hub runs detached with nowhere to print, so a toast that fails says why in hub.log.
     let errors = '';
     child.stderr.on('data', (chunk) => { errors += chunk; });
     child.on('error', (err) => hubLog(`toast could not start: ${err.message}`));
     child.on('exit', (code) => { if (code !== 0) hubLog(`toast failed (exit ${code}): ${errors.trim()}`); });
+    return true;
 }
 
 // Who is waiting on their inbox right now: an agent listed here is listening and will be woken.
@@ -267,7 +333,7 @@ app.post('/push/request', async (req, res) => {
 
 app.get('/push', (req, res) => res.json({ pending: pendingPush, pushing }));
 
-app.post('/push/decline', async (req, res) => {
+app.post('/push/decline', requireOwner, async (req, res) => {
     if (!pendingPush) return res.json({ status: 'nothing pending' });
     const { room, agent } = pendingPush;
     pendingPush = null;
@@ -275,7 +341,7 @@ app.post('/push/decline', async (req, res) => {
     res.json({ status: 'declined' });
 });
 
-app.post('/push/approve', async (req, res) => {
+app.post('/push/approve', requireOwner, async (req, res) => {
     const id = Number((req.body || {}).id);
     if (pushing) return res.status(409).json({ error: 'a push is already running' });
     if (!pendingPush || pendingPush.id !== id) return res.status(409).json({ error: 'that push question is no longer pending; ask the agent to ask again' });
@@ -337,7 +403,7 @@ async function openTry(id) {
     return row;
 }
 
-app.post('/tries/:id/launch', async (req, res) => {
+app.post('/tries/:id/launch', requireOwner, async (req, res) => {
     try {
         const row = await openTry(req.params.id);
         if (!require('fs').existsSync(row.program)) return res.status(409).json({ error: `the build is gone: ${row.program}` });
@@ -353,7 +419,7 @@ app.post('/tries/:id/launch', async (req, res) => {
     }
 });
 
-app.post('/tries/:id/approve', async (req, res) => {
+app.post('/tries/:id/approve', requireOwner, async (req, res) => {
     try {
         const row = await openTry(req.params.id);
         await run(`UPDATE tries SET status = 'approved' WHERE id = ?`, [row.id]);
@@ -362,7 +428,7 @@ app.post('/tries/:id/approve', async (req, res) => {
     } catch (err) { res.status(err.status || 500).json({ error: err.message }); }
 });
 
-app.post('/tries/:id/changes', async (req, res) => {
+app.post('/tries/:id/changes', requireOwner, async (req, res) => {
     const note = String((req.body || {}).note || '').trim();
     if (!note) return res.status(400).json({ error: 'say what needs changing' });
     try {
@@ -501,6 +567,8 @@ async function isFor(agent, message) {
 // finished agent keeps listening. Reading moves the agent's place forward, so each message is handed over once.
 app.get('/inbox/:agentId', async (req, res) => {
     const agent = req.params.agentId;
+    // A hosted agent's messages go only to crewroom's host, so an app window left open for it can't take them.
+    if (hostedAgents().includes(agent) && !isHost(req)) return res.status(409).json({ error: `${agent} is hosted by crewroom; its app must not listen for it`, hosted: true });
     const wait = Math.min(Math.max(parseInt(req.query.wait, 10) || 0, 0), 3600);
     try {
         let place = await get('SELECT last_id FROM inbox WHERE agent_id = ?', [agent]);
@@ -554,8 +622,128 @@ app.get('/inbox/:agentId', async (req, res) => {
         if (!res.writableEnded) res.json({ agent, messages: [] });
     } catch (err) { if (!res.writableEnded) res.status(500).json({ error: err.message }); }
 });
+// Hosted sessions. host.js runs the agents that agents.json gives a "host" ({ "engine": "claude", ... }) inside
+// crewroom itself instead of in their own app. The hub starts it, owns the session list, keeps each session's
+// recent events in memory for the page, and passes the owner's input and permission answers to it. The host
+// proves itself with a token it got from the hub at start; agents never see it.
+const HOST_TOKEN = crypto.randomBytes(32).toString('hex');
+const isHost = (req) => req.headers['x-crewroom-host'] === HOST_TOKEN;
+const hostedAgents = () => Object.entries(settings().agents || {}).filter(([, a]) => a && a.host && a.host.engine).map(([name]) => name);
+function requireHost(req, res, next) { return isHost(req) ? next() : res.status(403).json({ error: 'host only' }); }
+
+const sessionEvents = new Map();      // session id -> recent events (newest last)
+const pendingAsks = new Map();        // request id -> { session, tool, input, at }
+const hostQueue = [];                 // commands waiting for the host
+const hostWaiters = new Set();
+const sessionFeed = new Set();        // pages holding /session-events open
+let eventSeq = 0;
+const EVENT_KEEP = 400;
+function feed(frame) { const data = `data: ${JSON.stringify(frame)}\n\n`; for (const res of sessionFeed) res.write(data); }
+function toHost(command) { hostQueue.push(command); for (const wake of [...hostWaiters]) wake(); }
+
+app.get('/session-events', (req, res) => {
+    res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
+    res.flushHeaders();
+    res.write(': connected\n\n');
+    sessionFeed.add(res);
+    const keepAlive = setInterval(() => res.write(': ping\n\n'), 25000);
+    req.on('close', () => { clearInterval(keepAlive); sessionFeed.delete(res); });
+});
+
+app.get('/sessions', async (req, res) => {
+    try {
+        const rows = await all('SELECT * FROM sessions ORDER BY agent', []);
+        res.json({ sessions: rows, asks: [...pendingAsks.entries()].map(([id, a]) => ({ id, ...a })) });
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/sessions/:id/events', (req, res) => res.json({ events: sessionEvents.get(req.params.id) || [] }));
+
+// The owner, from the page.
+app.post('/sessions/:id/input', requireOwner, async (req, res) => {
+    const text = String((req.body || {}).text || '').trim();
+    if (!text) return res.status(400).json({ error: 'text is required' });
+    if (!(await get('SELECT 1 FROM sessions WHERE id = ?', [req.params.id]))) return res.status(404).json({ error: 'no such session' });
+    toHost({ type: 'input', session: req.params.id, text });
+    res.json({ queued: true });
+});
+app.post('/sessions/:id/interrupt', requireOwner, (req, res) => { toHost({ type: 'interrupt', session: req.params.id }); res.json({ queued: true }); });
+app.post('/sessions/:id/permission', requireOwner, (req, res) => {
+    const { request_id: requestId, allow, note } = req.body || {};
+    const ask = pendingAsks.get(requestId);
+    if (!ask || ask.session !== req.params.id) return res.status(409).json({ error: 'that question is no longer waiting' });
+    pendingAsks.delete(requestId);
+    toHost({ type: 'permission', session: req.params.id, request_id: requestId, allow: Boolean(allow), note: note ? String(note) : '' });
+    feed({ type: 'asks' });
+    res.json({ sent: true });
+});
+
+// The host.
+app.post('/host/sessions', requireHost, async (req, res) => {
+    const s = req.body || {};
+    if (!s.id || !s.agent || !s.engine) return res.status(400).json({ error: 'id, agent and engine are required' });
+    try {
+        await run(`INSERT INTO sessions (id, agent, engine, engine_ref, folder, model, state) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET engine_ref = COALESCE(excluded.engine_ref, engine_ref), folder = excluded.folder,
+            model = excluded.model, state = excluded.state, updated = CURRENT_TIMESTAMP`,
+            [s.id, s.agent, s.engine, s.engine_ref || null, s.folder || null, s.model || null, s.state || 'starting']);
+        const row = await get('SELECT * FROM sessions WHERE id = ?', [s.id]);
+        feed({ type: 'session', session: row });
+        res.json({ session: row });
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/host/sessions', requireHost, async (req, res) => {
+    try { res.json({ sessions: await all('SELECT * FROM sessions', []) }); } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/host/sessions/:id/events', requireHost, async (req, res) => {
+    const id = req.params.id;
+    const list = sessionEvents.get(id) || [];
+    for (const raw of (req.body || {}).events || []) {
+        const event = { ...raw, seq: ++eventSeq, at: Date.now() };
+        list.push(event);
+        if (event.kind === 'permission_ask') pendingAsks.set(event.request_id, { session: id, tool: event.tool, input: event.input, at: event.at });
+        if (event.kind === 'permission_done') pendingAsks.delete(event.request_id);
+        if (event.kind === 'state') await run('UPDATE sessions SET state = ?, updated = CURRENT_TIMESTAMP WHERE id = ?', [event.state, id]).catch(() => {});
+        feed({ type: 'event', session: id, event });
+    }
+    if (list.length > EVENT_KEEP) list.splice(0, list.length - EVENT_KEEP);
+    sessionEvents.set(id, list);
+    res.json({ ok: true });
+});
+app.get('/host/commands', requireHost, async (req, res) => {
+    const wait = Math.min(Math.max(parseInt(req.query.wait, 10) || 0, 0), 60) * 1000;
+    if (!hostQueue.length && wait) {
+        await new Promise((resolve) => {
+            const done = () => { clearTimeout(timer); hostWaiters.delete(done); resolve(); };
+            const timer = setTimeout(done, wait);
+            hostWaiters.add(done);
+            req.on('close', done);
+        });
+    }
+    res.json({ commands: hostQueue.splice(0) });
+});
+
+// Starts host.js when any agent is hosted, and again if it stops (it exits when it loses the hub).
+let hostChild = null;
+let hostRestarts = 0;
+function startHost() {
+    if (hostChild || !hostedAgents().length) return;
+    const out = require('fs').openSync(path.join(DATA, 'host.log'), 'a');
+    hostChild = spawn(process.execPath, [path.join(__dirname, 'host.js')], {
+        cwd: APP, env: { ...process.env, CREWROOM_HOST_TOKEN: HOST_TOKEN, CREWROOM_PORT: PORT_STR }, stdio: ['ignore', out, out], windowsHide: true,
+    });
+    hubLog(`host started (pid ${hostChild.pid}) for ${hostedAgents().join(', ')}`);
+    const started = Date.now();
+    hostChild.on('exit', (code) => {
+        hubLog(`host exited (code ${code})`);
+        hostChild = null;
+        hostRestarts = Date.now() - started > 10 * 60 * 1000 ? 0 : hostRestarts + 1;
+        setTimeout(startHost, Math.min(60000, 2000 * 2 ** hostRestarts));
+    });
+}
+process.on('exit', () => { try { hostChild?.kill(); } catch { /* already gone */ } });
+
 // Local only: nothing on the network can post into the agents' sessions.
-const server = app.listen(PORT, '127.0.0.1', () => console.error(`Crewroom hub on http://localhost:${PORT}`));
+const server = app.listen(PORT, '127.0.0.1', () => { console.error(`Crewroom hub on http://localhost:${PORT}`); startHost(); });
 // Listening agents hold requests open for minutes; Node's default request timeout would cut them off.
 server.requestTimeout = 0;
 server.headersTimeout = 0;
