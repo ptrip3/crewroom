@@ -743,7 +743,8 @@ function startHost() {
 process.on('exit', () => { try { hostChild?.kill(); } catch { /* already gone */ } });
 
 // Local only: nothing on the network can post into the agents' sessions.
-const server = app.listen(PORT, '127.0.0.1', () => { console.error(`Crewroom hub on http://localhost:${PORT}`); startHost(); });
+// Express 5 also calls this back when listening fails (port taken), with the error: start nothing then.
+const server = app.listen(PORT, '127.0.0.1', (err) => { if (err) return; console.error(`Crewroom hub on http://localhost:${PORT}`); startHost(); });
 // Listening agents hold requests open for minutes; Node's default request timeout would cut them off.
 server.requestTimeout = 0;
 server.headersTimeout = 0;
