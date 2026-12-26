@@ -77,6 +77,23 @@ function engineEnv(agent) {
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(CLAUDE|ANTHROPIC)/.test(k) && k !== 'CREWROOM_HOST_TOKEN'));
     return { ...env, CREWROOM_HOSTED: '1', AGENT_ID: agent };
 }
+// Git in an agent's folder, read-only as far as the agent's work goes. snapshot() writes the whole worktree (tracked
+// changes and untracked files, minus ignored ones) as a tree object through a throwaway copy of the index: the real
+// index, HEAD and branch are untouched, and the copied stat cache means only changed files are read again.
+const git = (dir, args, env) => new Promise((resolve) => {
+    require('child_process').execFile('git', args, { cwd: dir, env: env ? { ...process.env, ...env } : process.env, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, windowsHide: true, timeout: 60000 },
+        (err, stdout) => resolve(err ? null : stdout));
+});
+async function snapshot(dir) {
+    if ((await git(dir, ['rev-parse', '--is-inside-work-tree']))?.trim() !== 'true') return null;
+    const index = path.resolve(dir, (await git(dir, ['rev-parse', '--git-path', 'index']) || '').trim());
+    const temp = path.join(require('os').tmpdir(), `crewroom-index-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+    try {
+        if (fsSync.existsSync(index)) fsSync.copyFileSync(index, temp);
+        if ((await git(dir, ['add', '-A'], { GIT_INDEX_FILE: temp })) == null) return null;
+        return (await git(dir, ['write-tree'], { GIT_INDEX_FILE: temp }))?.trim() || null;
+    } finally { try { fsSync.unlinkSync(temp); } catch { /* never made */ } }
+}
 const agentFolder = (agent) => settings().agents?.[agent]?.folder || path.join(settings().project?.dir || '', agent);
 
 // Tools that only read, or only ask the owner, run without a question; everything else that the engine's own
@@ -95,18 +112,25 @@ class HostedSession {
         this.agent = agent;
         this.config = config;
         this.engine = engine;
-        this.id = `${agent}-${engine}`;
-        this.send = eventSender(this.id);
+        this.id = config.side ? config.side.id : `${agent}-${engine}`;
+        this.parent = config.side ? config.side.parent : null;
+        const send = eventSender(this.id);
+        // The last few things said, so a side chat on an engine with no fork can start from a short summary.
+        this.recent = [];
+        this.send = (e) => { if (e.kind === 'user' || e.kind === 'text') this.recent = [...this.recent, `${e.kind === 'user' ? 'User' : 'You'}: ${clip(e.text, 1500)}`].slice(-10); send(e); };
         this.asks = new Map();
         this.pendingTurns = 0;
         this.idleWaiters = [];
         this.model = config.model || null;
     }
 
+    // A side chat: a read-only fork of a hosted session. No agent token, no room wake-ups, no locks, no pushes.
+    get side() { return Boolean(this.config.side); }
+
     async knownRef() { return (await hub('/host/sessions')).sessions.find((s) => s.id === this.id)?.engine_ref || null; }
 
     // The agent token its crewroom MCP server sends, so the hub knows posts really come from this agent.
-    async mintToken() { this.agentToken = (await hub('/host/tokens', 'POST', { agent: this.agent })).token; }
+    async mintToken() { if (this.side) return; this.agentToken = (await hub('/host/tokens', 'POST', { agent: this.agent })).token; }
 
     // Another agent's open task holding this file, or null. A lookup failure doesn't block the edit.
     async lockFor(file) {
@@ -136,7 +160,7 @@ class HostedSession {
     lockText(held) { return `${held.file} is in task #${held.task}, which belongs to ${held.agent}. Leave it to them, or ask the lead to move the task.`; }
 
     async register(state, engineRef) {
-        await hub('/host/sessions', 'POST', { id: this.id, agent: this.agent, engine: this.engine, engine_ref: engineRef, folder: agentFolder(this.agent), model: this.model, state });
+        await hub('/host/sessions', 'POST', { id: this.id, agent: this.agent, engine: this.engine, engine_ref: engineRef, folder: agentFolder(this.agent), model: this.model, state, parent: this.parent });
     }
 
     setState(state) { this.state = state; this.send({ kind: 'state', state }); }
@@ -145,24 +169,36 @@ class HostedSession {
     // watching times out as a deny and quietly weakens the work. "default" asks on the page.
     permissionMode() { return this.config.permission_mode || 'bypassPermissions'; }
 
-    // One user turn: a wake-up from crewroom or text the owner typed on the page.
+    // One user turn: a wake-up from crewroom or text the owner typed on the page. The first turn of a busy stretch
+    // snapshots the worktree first, so the Changes panel can show exactly what this stretch changed.
     turn(text, from) {
         this.send({ kind: 'user', from, text: clip(text, 4000) });
+        if (!this.pendingTurns && !this.side) this.ready = snapshot(agentFolder(this.agent)).then((tree) => { this.fromTree = tree; });
         this.pendingTurns++;
         this.setState('working');
-        this.sendTurn(text);
+        (this.ready || Promise.resolve()).then(() => this.sendTurn(text));
     }
 
     turnDone() {
         this.pendingTurns = Math.max(0, this.pendingTurns - 1);
-        if (!this.pendingTurns) { this.setState('idle'); this.idleWaiters.splice(0).forEach((resolve) => resolve()); }
+        if (this.pendingTurns) return;
+        this.setState('idle');
+        this.idleWaiters.splice(0).forEach((resolve) => resolve());
+        const from = this.fromTree;
+        this.fromTree = null;
+        if (from) snapshot(agentFolder(this.agent)).then(async (to) => {
+            if (!to || to === from) return;
+            const out = await git(agentFolder(this.agent), ['diff', '--numstat', from, to]);
+            const files = (out || '').split('\n').filter(Boolean).slice(0, 200).map((l) => { const [a, d, ...f] = l.split('\t'); return { file: f.join('\t'), added: a === '-' ? null : Number(a), removed: d === '-' ? null : Number(d) }; });
+            if (files.length) this.send({ kind: 'turn_diff', from, to, files });
+        }).catch(() => {});
     }
 
     idle() { return this.pendingTurns ? new Promise((resolve) => this.idleWaiters.push(resolve)) : Promise.resolve(); }
 
     // Waits for crewroom messages meant for this agent whenever the session is idle, like the app hooks do.
     async listen() {
-        while (!this.stopped) {
+        while (!this.stopped && !this.side) {
             await this.idle();
             try {
                 const { messages } = await hub(`/inbox/${encodeURIComponent(this.agent)}?wait=300`);
@@ -189,11 +225,37 @@ class HostedSession {
     command(c) {
         if (c.type === 'input') this.turn(c.text, 'owner');
         else if (c.type === 'interrupt') Promise.resolve(this.interrupt()).catch((err) => log(`${this.agent}: interrupt: ${err.message}`));
+        else if (c.type === 'side') this.openSide(c.id);
+        else if (c.type === 'close' && this.side) this.closeSide();
         else if (c.type === 'permission') { const resolve = this.asks.get(c.request_id); this.asks.delete(c.request_id); if (resolve) resolve({ allow: c.allow, note: c.note }); }
+    }
+
+    openSide(id) {
+        const seed = this.recent.length ? `Recent conversation in the main session:\n${this.recent.join('\n')}` : '';
+        const side = new this.constructor(this.agent, { ...this.config, side: { id, parent: this.id, ref: this.engineRef, seed } });
+        sessions.set(id, side);
+        log(`${this.agent}: side chat ${id} opening`);
+        side.start().catch((err) => side.failed(err));
+    }
+
+    async closeSide() {
+        this.stopped = true;
+        try { this.close(); } catch { /* already closed */ }
+        sessions.delete(this.id);
+        await hub(`/host/sessions/${encodeURIComponent(this.id)}/gone`, 'POST', {}).catch(() => {});
+        log(`${this.agent}: side chat ${this.id} closed`);
     }
 
     failed(err) {
         if (this.stopped) return;
+        if (this.side) {
+            log(`${this.id}: ${err.message}`);
+            this.send({ kind: 'error', text: `Side chat ended: ${clip(err.message, 400)}` });
+            this.setState('error');
+            this.stopped = true;
+            try { this.close(); } catch { /* already closed */ }
+            return;
+        }
         log(`${this.agent}: ${err.stack || err.message}`);
         this.send({ kind: 'error', text: clip(err.message, 600) });
         this.setState('error');
@@ -214,7 +276,7 @@ class ClaudeSession extends HostedSession {
 
     async start() {
         const { query } = await import('@anthropic-ai/claude-agent-sdk');
-        this.engineRef = await this.knownRef();
+        this.engineRef = this.side ? null : await this.knownRef();
         await this.register('starting', this.engineRef);
         await this.mintToken();
         const env = engineEnv(this.agent);
@@ -229,12 +291,13 @@ class ClaudeSession extends HostedSession {
                 // Stop hook among them) and claude.ai connectors don't.
                 settingSources: ['project'],
                 strictMcpConfig: true,
-                permissionMode: this.permissionMode(),
-                allowDangerouslySkipPermissions: this.permissionMode() === 'bypassPermissions',
-                mcpServers: { crewroom: { type: 'stdio', command: process.execPath, args: [path.join(__dirname, 'server.js')], env: { ...env, CREWROOM_AGENT_TOKEN: this.agentToken } } },
+                permissionMode: this.side ? 'bypassPermissions' : this.permissionMode(),
+                allowDangerouslySkipPermissions: this.side || this.permissionMode() === 'bypassPermissions',
+                ...(this.side ? { forkSession: true } : {}),
+                mcpServers: this.side ? {} : { crewroom: { type: 'stdio', command: process.execPath, args: [path.join(__dirname, 'server.js')], env: { ...env, CREWROOM_AGENT_TOKEN: this.agentToken } } },
                 // Hooks run in every permission mode (canUseTool doesn't in bypass): file locks and the push rule.
                 hooks: { PreToolUse: [{ hooks: [(input) => this.preToolUse(input)] }] },
-                resume: this.engineRef || undefined,
+                resume: (this.side ? this.config.side.ref : this.engineRef) || undefined,
                 canUseTool: (tool, input, opts) => this.permission(tool, input, opts),
             },
         });
@@ -244,7 +307,11 @@ class ClaudeSession extends HostedSession {
         this.listen();
     }
 
-    sendTurn(text) { this.turns.push(text); }
+    sendTurn(text) {
+        // A forked conversation keeps its recorded system prompt, so the side-chat rule goes in the first message.
+        if (this.side && !this.seeded) { this.seeded = true; text = `${SIDE_PROMPT}\n\n${text}`; }
+        this.turns.push(text);
+    }
     interrupt() { return this.query?.interrupt(); }
     close() { this.turns?.close(); }
 
@@ -287,6 +354,7 @@ class ClaudeSession extends HostedSession {
         };
         const tool = input.tool_name;
         const args = input.tool_input || {};
+        if (this.side && !SIDE_TOOLS.test(tool)) return deny('this is a side chat: it can read and search, nothing else. Answer from what you can read.');
         if ((tool === 'Bash' || tool === 'PowerShell') && PUSH_COMMAND.test(String(args.command || ''))) {
             return deny('crewroom agents never push. Use the ask_to_push tool; the owner approves it on the page and the hub pushes.');
         }
@@ -316,7 +384,7 @@ class CodexSession extends HostedSession {
         const server = path.join(__dirname, 'server.js');
         // -c overrides apply to this process only: crewroom's MCP server under this agent's name, and Codex's own
         // hooks off (crewroom's Stop hook would otherwise long-poll the inbox inside every hosted turn).
-        const args = ['app-server', '-c', 'features.hooks=false',
+        const args = this.side ? ['app-server', '-c', 'features.hooks=false'] : ['app-server', '-c', 'features.hooks=false',
             '-c', `mcp_servers.crewroom.command=${tomlString(process.execPath)}`,
             '-c', `mcp_servers.crewroom.args=[${tomlString(server)}]`,
             '-c', `mcp_servers.crewroom.env.AGENT_ID=${tomlString(this.agent)}`,
@@ -370,7 +438,7 @@ class CodexSession extends HostedSession {
     }
 
     async start() {
-        this.engineRef = await this.knownRef();
+        this.engineRef = this.side ? null : await this.knownRef();
         await this.register('starting', this.engineRef);
         await this.mintToken();
         this.rpcStart();
@@ -381,7 +449,8 @@ class CodexSession extends HostedSession {
         if (limits?.rateLimits) this.limits(limits.rateLimits);
         const params = { cwd: agentFolder(this.agent), ...this.policy(), ...(this.config.model ? { model: this.config.model } : {}) };
         let thread = null;
-        if (this.engineRef) thread = await this.rpc('thread/resume', { threadId: this.engineRef, ...params }).catch((err) => { log(`${this.agent}: resume failed (${err.message}); starting a new thread`); return null; });
+        if (this.side) thread = await this.rpc('thread/fork', { threadId: this.config.side.ref, cwd: agentFolder(this.agent), approvalPolicy: 'never', sandbox: 'read-only', ephemeral: true, excludeTurns: true, developerInstructions: SIDE_PROMPT });
+        else if (this.engineRef) thread = await this.rpc('thread/resume', { threadId: this.engineRef, ...params }).catch((err) => { log(`${this.agent}: resume failed (${err.message}); starting a new thread`); return null; });
         if (!thread) thread = await this.rpc('thread/start', params);
         this.threadId = thread.thread?.id;
         this.model = thread.model || this.config.model || null;
@@ -590,13 +659,14 @@ class AcpSession extends HostedSession {
     replyError(id, message) { this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32601, message } }) + '\n'); }
 
     mcpServers() {
+        if (this.side) return [];
         const env = { AGENT_ID: this.agent, CREWROOM_HOSTED: '1', CREWROOM_AGENT_TOKEN: this.agentToken };
         for (const k of ['CREWROOM_PORT', 'CREWROOM_HOME']) if (process.env[k]) env[k] = process.env[k];
         return [{ name: 'crewroom', command: process.execPath, args: [path.join(__dirname, 'server.js')], env: Object.entries(env).map(([name, value]) => ({ name, value })) }];
     }
 
     async start() {
-        this.engineRef = await this.knownRef();
+        this.engineRef = this.side ? null : await this.knownRef();
         await this.register('starting', this.engineRef);
         await this.mintToken();
         this.rpcStart();
@@ -626,7 +696,12 @@ class AcpSession extends HostedSession {
         }
     }
 
-    sendTurn(text) { this.queue.push(text); this.pump(); }
+    sendTurn(text) {
+        // ACP has no fork: a side chat is a new session that starts from a short summary of the main one.
+        if (this.side && !this.seeded) { this.seeded = true; text = `${SIDE_PROMPT}\n\n${this.config.side.seed || ''}\n\nThe user's question:\n${text}`; }
+        this.queue.push(text);
+        this.pump();
+    }
     async pump() {
         if (this.busy || !this.queue.length) return;
         this.busy = true;
@@ -705,6 +780,7 @@ class AcpSession extends HostedSession {
         const answer = (allow) => this.reply(msg.id, { outcome: { outcome: 'selected', optionId: pick(allow).optionId } });
         const what = `${full.title || ''} ${JSON.stringify(full.rawInput || {})}`;
         (this.permissionChecked ||= new Set()).add(tc.toolCallId);
+        if (this.side && !['read', 'search', 'fetch', 'think'].includes(full.kind)) { this.send({ kind: 'error', text: `Refused ${full.kind || 'a tool'} in a side chat: it only reads.` }); return answer(false); }
         if (full.kind === 'execute' && PUSH_COMMAND.test(what)) { this.send({ kind: 'error', text: 'Refused a git push: crewroom agents use ask_to_push.' }); return answer(false); }
         if (full.kind === 'edit') {
             const held = await this.heldPaths(AcpSession.paths(full).map((p) => ({ path: p })));
@@ -716,6 +792,10 @@ class AcpSession extends HostedSession {
     }
 }
 for (const name of Object.keys(ACP_PROFILES)) ACP_PROFILES[name].Engine = AcpSession;
+
+// Side chats: what they are told, and (Claude) the only tools they get.
+const SIDE_PROMPT = 'This is a side chat the user opened beside your main session. Answer questions and look things up, but change nothing: do not edit files, run commands that change anything, post to crewroom or push. The main session carries on separately.';
+const SIDE_TOOLS = /^(Read|Grep|Glob|LS|NotebookRead|WebSearch|WebFetch|TodoWrite|ToolSearch)$/;
 
 const ENGINES = { claude: ClaudeSession, codex: CodexSession, antigravity: AcpSession, cursor: AcpSession, copilot: AcpSession };
 const sessions = new Map();

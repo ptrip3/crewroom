@@ -35,6 +35,11 @@ db.serialize(() => {
     // Agent sessions crewroom hosts itself (host.js): one row per session, the engine's own id for resuming it.
     db.run(`CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, agent TEXT NOT NULL, engine TEXT NOT NULL, engine_ref TEXT,
         folder TEXT, model TEXT, state TEXT, created DATETIME DEFAULT CURRENT_TIMESTAMP, updated DATETIME DEFAULT CURRENT_TIMESTAMP)`);
+    // A side chat is a session with a parent: a read-only fork of that session, gone when closed or when the host restarts.
+    db.run('ALTER TABLE sessions ADD COLUMN parent TEXT', () => { /* already there */ });
+    db.run('DELETE FROM sessions WHERE parent IS NOT NULL', () => { /* column just added */ });
+    // What each busy stretch of a hosted session changed: two git tree ids in its folder and the files between them.
+    db.run('CREATE TABLE IF NOT EXISTS turn_diffs (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, from_tree TEXT, to_tree TEXT, files TEXT, at INTEGER)');
     // Every decision that waits for the owner: a push, a build to try, a hosted session's permission ask. One row each,
     // kept after it is decided (who, when, how), and it survives a hub restart. /push and /tries read and write it.
     db.run(`CREATE TABLE IF NOT EXISTS approvals (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, agent TEXT, session_id TEXT,
@@ -61,11 +66,13 @@ async function decideApproval(where, status, decidedBy, note) {
 
 // Agent tokens. A request carrying x-crewroom-agent is that agent, whatever its body says. Grace mode (the default)
 // rewrites a body that claims another agent and logs it; "agent_tokens": "enforce" refuses it, and also refuses a
-// tokenless request that claims a hosted agent (hosted agents always have one). Outside apps without a token keep
-// working in both modes until they are given one.
+// tokenless request that claims a hosted agent (hosted agents always have one) or an outside agent the owner has
+// issued a token to (on the page; the app gets it as CREWROOM_AGENT_TOKEN in its MCP server's env). Outside apps
+// that were never given a token keep working in both modes.
 const tokenHash = (t) => crypto.createHash('sha256').update(String(t)).digest('hex');
 const tokenAgents = new Map();
-db.all('SELECT token_hash, agent FROM agent_tokens', [], (err, rows) => { for (const r of rows || []) tokenAgents.set(r.token_hash, r.agent); });
+const outsideAgents = new Set();     // agents holding an owner-issued token
+db.all('SELECT token_hash, agent, source FROM agent_tokens', [], (err, rows) => { for (const r of rows || []) { tokenAgents.set(r.token_hash, r.agent); if (r.source === 'outside') outsideAgents.add(r.agent); } });
 async function mintToken(agent, source) {
     const token = crypto.randomBytes(32).toString('hex');
     await run('DELETE FROM agent_tokens WHERE agent = ? AND source = ?', [agent, source]);
@@ -74,6 +81,7 @@ async function mintToken(agent, source) {
     for (const r of rows) tokenAgents.set(r.token_hash, agent);
     await run('INSERT INTO agent_tokens (token_hash, agent, source) VALUES (?, ?, ?)', [tokenHash(token), agent, source]);
     tokenAgents.set(tokenHash(token), agent);
+    if (source === 'outside') outsideAgents.add(agent);
     return token;
 }
 
@@ -119,9 +127,9 @@ app.use((req, res, next) => {
             if (tokenMode() === 'enforce') return res.status(403).json({ error: `this token belongs to ${req.tokenAgent}, not ${claimed}` });
         }
         req.body[field] = req.tokenAgent;
-    } else if (!req.tokenAgent && claimed && settings().agents?.[claimed]?.host?.engine) {
-        hubLog(`${req.method} ${req.path} claimed hosted agent ${claimed} without its token${tokenMode() === 'enforce' ? '; refused' : ''}`);
-        if (tokenMode() === 'enforce') return res.status(403).json({ error: `${claimed} is hosted by crewroom; only its own session can act as it` });
+    } else if (!req.tokenAgent && claimed && (settings().agents?.[claimed]?.host?.engine || outsideAgents.has(claimed))) {
+        hubLog(`${req.method} ${req.path} claimed ${claimed} without its token${tokenMode() === 'enforce' ? '; refused' : ''}`);
+        if (tokenMode() === 'enforce') return res.status(403).json({ error: `${claimed} has an agent token; requests acting as it must carry it` });
     }
     next();
 });
@@ -537,6 +545,22 @@ app.get('/locks', async (req, res) => {
     try { res.json({ held_by: await lockHolder(req.query.path, req.query.agent || req.tokenAgent) }); } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+// The owner issues an outside app its agent token. Shown once; only the hash is kept. Issuing again replaces it.
+app.post('/agents/:agent/token', requireOwner, async (req, res) => {
+    const agent = String(req.params.agent || '').trim();
+    if (!/^[\w.-]{1,64}$/.test(agent)) return res.status(400).json({ error: 'agent names are letters, digits, dot, dash and underscore' });
+    if (settings().agents?.[agent]?.host?.engine) return res.status(400).json({ error: `${agent} is hosted; crewroom gives it a token itself` });
+    try {
+        const token = await mintToken(agent, 'outside');
+        hubLog(`owner issued an agent token for ${agent}`);
+        res.json({ agent, token, mode: tokenMode() });
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.get('/agent-tokens', async (req, res) => {
+    try { res.json({ mode: tokenMode(), tokens: await all('SELECT agent, source, issued FROM agent_tokens ORDER BY agent', []) }); }
+    catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 app.get('/approvals', async (req, res) => {
     try {
         const status = req.query.status === 'all' ? null : 'pending';
@@ -737,6 +761,7 @@ function requireHost(req, res, next) { return isHost(req) ? next() : res.status(
 
 const sessionEvents = new Map();      // session id -> recent events (newest last)
 const pendingAsks = new Map();        // request id -> { session, tool, input, at }
+const lastLimits = new Map();         // session id -> its latest plan-limits event
 const hostQueue = [];                 // commands waiting for the host
 const hostWaiters = new Set();
 const sessionFeed = new Set();        // pages holding /session-events open
@@ -757,10 +782,51 @@ app.get('/session-events', (req, res) => {
 app.get('/sessions', async (req, res) => {
     try {
         const rows = await all('SELECT * FROM sessions ORDER BY agent', []);
-        res.json({ sessions: rows, asks: [...pendingAsks.entries()].map(([id, a]) => ({ id, ...a })) });
+        res.json({ sessions: rows.map((r) => ({ ...r, limits: lastLimits.get(r.id) || null })), asks: [...pendingAsks.entries()].map(([id, a]) => ({ id, ...a })) });
     } catch (err) { res.status(500).json({ error: err.message }); }
 });
 app.get('/sessions/:id/events', (req, res) => res.json({ events: sessionEvents.get(req.params.id) || [] }));
+
+// The Changes panel: what a hosted session's folder holds against main, and what each turn changed (the host
+// snapshots the worktree as a git tree before and after every turn, so commits and the owner's own edits don't blur
+// a turn's diff). Read-only git, run with execFile in the session's folder.
+const gitIn = (dir, args, max = 2 * 1024 * 1024) => new Promise((resolve) => {
+    require('child_process').execFile('git', ['-C', dir, ...args], { encoding: 'utf8', maxBuffer: max, windowsHide: true, timeout: 20000 },
+        (err, stdout) => resolve(err ? null : stdout));
+});
+const SHA = /^[0-9a-f]{40}$/;
+async function sessionFolder(id) { return (await get('SELECT folder FROM sessions WHERE id = ?', [id]))?.folder || null; }
+app.get('/sessions/:id/changes', async (req, res) => {
+    try {
+        const dir = await sessionFolder(req.params.id);
+        const turns = (await all('SELECT from_tree, to_tree, files, at FROM turn_diffs WHERE session_id = ? ORDER BY id DESC LIMIT 50', [req.params.id]))
+            .reverse().map((t) => ({ from: t.from_tree, to: t.to_tree, at: t.at, files: JSON.parse(t.files || '[]') }));
+        if (!dir || (await gitIn(dir, ['rev-parse', '--is-inside-work-tree']))?.trim() !== 'true') return res.json({ git: false, turns });
+        const branch = (await gitIn(dir, ['rev-parse', '--abbrev-ref', 'HEAD']))?.trim() || null;
+        let base = null;
+        for (const b of ['main', 'origin/main', 'master']) if (b !== branch && (await gitIn(dir, ['rev-parse', '--verify', '--quiet', b]))) { base = b; break; }
+        const status = (await gitIn(dir, ['status', '--porcelain=v1', '-uall']) || '').split('\n').filter(Boolean).slice(0, 200)
+            .map((l) => ({ code: l.slice(0, 2).trim(), file: l.slice(3) }));
+        const numstat = (out) => (out || '').split('\n').filter(Boolean).slice(0, 200).map((l) => { const [a, d, ...f] = l.split('\t'); return { file: f.join('\t'), added: a === '-' ? null : Number(a), removed: d === '-' ? null : Number(d) }; });
+        const vsBase = base ? numstat(await gitIn(dir, ['diff', '--numstat', `${base}...HEAD`])) : [];
+        const commits = base ? (await gitIn(dir, ['log', '--oneline', '-20', `${base}..HEAD`]) || '').split('\n').filter(Boolean) : [];
+        res.json({ git: true, folder: dir, branch, base, status, vs_base: vsBase, commits, turns });
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+// One file's diff: between two turn snapshots, or the working tree against main (from=base).
+app.get('/sessions/:id/diff', async (req, res) => {
+    try {
+        const dir = await sessionFolder(req.params.id);
+        const { from, to, file } = req.query;
+        if (!dir) return res.status(404).json({ error: 'no such session' });
+        const range = from === 'base' && typeof req.query.base === 'string' && /^[\w./-]+$/.test(req.query.base) ? [`${req.query.base}...HEAD`]
+            : SHA.test(from || '') && SHA.test(to || '') ? [from, to] : null;
+        if (!range) return res.status(400).json({ error: 'from and to must be turn snapshots, or from=base with base=<branch>' });
+        const out = await gitIn(dir, ['diff', '--no-color', ...range, '--', ...(file ? [String(file)] : [])]);
+        if (out == null) return res.status(500).json({ error: 'git diff failed' });
+        res.json({ diff: out.length > 200000 ? out.slice(0, 200000) + '\n… (cut at 200 KB)' : out });
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
 
 // The owner, from the page.
 app.post('/sessions/:id/input', requireOwner, async (req, res) => {
@@ -769,6 +835,29 @@ app.post('/sessions/:id/input', requireOwner, async (req, res) => {
     if (!(await get('SELECT 1 FROM sessions WHERE id = ?', [req.params.id]))) return res.status(404).json({ error: 'no such session' });
     toHost({ type: 'input', session: req.params.id, text });
     res.json({ queued: true });
+});
+// Side chats: the host forks the session read-only and registers the fork with this one as its parent.
+app.post('/sessions/:id/side', requireOwner, async (req, res) => {
+    const row = await get('SELECT * FROM sessions WHERE id = ?', [req.params.id]).catch(() => null);
+    if (!row) return res.status(404).json({ error: 'no such session' });
+    if (row.parent) return res.status(400).json({ error: 'a side chat cannot have side chats of its own' });
+    if (!row.engine_ref) return res.status(409).json({ error: 'the session has no conversation to fork yet' });
+    const id = `${row.id}~side${Date.now().toString(36)}`;
+    toHost({ type: 'side', session: row.id, id });
+    res.json({ queued: true, id });
+});
+app.post('/sessions/:id/close', requireOwner, async (req, res) => {
+    const row = await get('SELECT parent FROM sessions WHERE id = ?', [req.params.id]).catch(() => null);
+    if (!row?.parent) return res.status(400).json({ error: 'only side chats can be closed here' });
+    toHost({ type: 'close', session: req.params.id });
+    res.json({ queued: true });
+});
+app.post('/host/sessions/:id/gone', requireHost, async (req, res) => {
+    await run('DELETE FROM sessions WHERE id = ? AND parent IS NOT NULL', [req.params.id]).catch(() => {});
+    sessionEvents.delete(req.params.id);
+    run('DELETE FROM turn_diffs WHERE session_id = ?', [req.params.id]).catch(() => {});
+    feed({ type: 'session_gone', session: req.params.id });
+    res.json({ ok: true });
 });
 app.post('/sessions/:id/interrupt', requireOwner, (req, res) => { toHost({ type: 'interrupt', session: req.params.id }); res.json({ queued: true }); });
 app.post('/sessions/:id/permission', requireOwner, (req, res) => {
@@ -786,10 +875,10 @@ app.post('/host/sessions', requireHost, async (req, res) => {
     const s = req.body || {};
     if (!s.id || !s.agent || !s.engine) return res.status(400).json({ error: 'id, agent and engine are required' });
     try {
-        await run(`INSERT INTO sessions (id, agent, engine, engine_ref, folder, model, state) VALUES (?, ?, ?, ?, ?, ?, ?)
+        await run(`INSERT INTO sessions (id, agent, engine, engine_ref, folder, model, state, parent) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET engine_ref = COALESCE(excluded.engine_ref, engine_ref), folder = excluded.folder,
             model = excluded.model, state = excluded.state, updated = CURRENT_TIMESTAMP`,
-            [s.id, s.agent, s.engine, s.engine_ref || null, s.folder || null, s.model || null, s.state || 'starting']);
+            [s.id, s.agent, s.engine, s.engine_ref || null, s.folder || null, s.model || null, s.state || 'starting', s.parent || null]);
         const row = await get('SELECT * FROM sessions WHERE id = ?', [s.id]);
         feed({ type: 'session', session: row });
         res.json({ session: row });
@@ -818,7 +907,7 @@ app.post('/host/sessions/:id/events', requireHost, async (req, res) => {
         list.push(event);
         if (event.kind === 'permission_ask') {
             pendingAsks.set(event.request_id, { session: id, tool: event.tool, input: event.input, at: event.at });
-            addApproval({ kind: 'tool', agent: id.replace(/-[a-z]+$/, ''), session_id: id, ref: event.request_id, payload: { tool: event.tool, input: event.input } }).catch(() => {});
+            addApproval({ kind: 'tool', agent: id.replace(/~side\w+$/, '').replace(/-[a-z]+$/, ''), session_id: id, ref: event.request_id, payload: { tool: event.tool, input: event.input } }).catch(() => {});
             // Nobody may be looking at the page: an unanswered ask becomes a deny after 30 minutes.
             const agent = id.replace(/-[a-z]+$/, '');
             toast(`${agent} is waiting for you`, `${event.tool} wants to run. Allow or Deny it on the crewroom page.`);
@@ -829,6 +918,10 @@ app.post('/host/sessions/:id/events', requireHost, async (req, res) => {
             decideApproval({ kind: 'tool', ref: event.request_id }, event.allow ? 'approved' : 'declined', timedOut ? 'timeout' : owner(), event.note).catch(() => {});
         }
         if (event.kind === 'state') await run('UPDATE sessions SET state = ?, updated = CURRENT_TIMESTAMP WHERE id = ?', [event.state, id]).catch(() => {});
+        if (event.kind === 'limits') lastLimits.set(id, event);
+        if (event.kind === 'turn_diff' && SHA.test(event.from || '') && SHA.test(event.to || '')) {
+            await run('INSERT INTO turn_diffs (session_id, from_tree, to_tree, files, at) VALUES (?, ?, ?, ?, ?)', [id, event.from, event.to, JSON.stringify(event.files || []), event.at]).catch(() => {});
+        }
         feed({ type: 'event', session: id, event });
     }
     if (list.length > EVENT_KEEP) list.splice(0, list.length - EVENT_KEEP);
@@ -853,6 +946,8 @@ let hostChild = null;
 let hostRestarts = 0;
 function startHost() {
     if (hostChild || !hostedAgents().length) return;
+    // Side chats live only in the host that opened them.
+    run('DELETE FROM sessions WHERE parent IS NOT NULL', []).then(() => feed({ type: 'session' }), () => {});
     const out = require('fs').openSync(path.join(DATA, 'host.log'), 'a');
     hostChild = spawn(process.execPath, [path.join(__dirname, 'host.js')], {
         cwd: APP, env: { ...process.env, CREWROOM_HOST_TOKEN: HOST_TOKEN, CREWROOM_PORT: PORT_STR }, stdio: ['ignore', out, out], windowsHide: true,

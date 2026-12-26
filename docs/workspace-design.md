@@ -405,6 +405,18 @@ not code paths. Hosted Antigravity replaces the VSIX for hosted use.
 **Phase 4: workspace UI.** Nested sessions and `start_session`, the Changes panel with per-turn diff, side chats,
 Approvals tab, agent tokens enforced.
 
+Phase 4 status (2026-12-26): built and tested on a throwaway hub (Claude, Codex, Copilot); not yet on the live hub.
+- Right panel with Changes / Tasks / Approvals. Per-turn diff as specified: the host writes the worktree as a tree
+  through a copy of the index (`GIT_INDEX_FILE`, real index untouched) at the start and end of each busy stretch;
+  the hub keeps the pairs in `turn_diffs` (they survive a restart) and serves `git diff` between them.
+- Side chats: Claude `forkSession` (99% cache read on the first turn), Codex `thread/fork` with `ephemeral` (needs
+  `excludeTurns: true`) and a read-only sandbox, ACP a new session seeded with the last few exchanges. All three
+  refused writes in testing. A forked Claude conversation reuses its recorded system prompt, so the side-chat rule
+  goes in the first message, and a PreToolUse hook allows only read tools whatever the model does.
+- Outside-app tokens: issued on the page, shown once. Under enforce, an agent holding one must send it; agents
+  never given one are untouched. Enforce is not yet switched on for the live hub.
+- Not done: `start_session` (an agent starting a sub-session) and per-account Copilot premium-request limits.
+
 **Phase 5 (optional): desktop shell.** Only signed. Until then an Edge `--app=http://127.0.0.1:3000` window.
 
 ## 6. Risks

@@ -202,8 +202,23 @@ Hosted agents follow the project's task locks: a Claude session can't edit a fil
 `git push` (both refused before they happen). A Codex session with approvals off can't be stopped mid-patch, so an
 edit to a locked file is reported to the file's owner in the room right after. Each hosted session also gets an agent
 token, so its posts provably come from it: `"agent_tokens": "enforce"` in agents.json refuses anyone else posting as a
-hosted agent (the default only logs it, in `data/hub.log`). Every push, try and permission decision is kept in the
-`approvals` table (`GET /approvals?status=all`).
+hosted agent (the default only logs it, in `data/hub.log`). An outside app can get a token too: **Token** in the
+Agents list issues one (shown once) for its crewroom MCP server's env as `CREWROOM_AGENT_TOKEN`; from then on, under
+enforce, posts as that agent without it are refused. Apps that were never given one keep working. Every push, try
+and permission decision is kept in the `approvals` table (`GET /approvals?status=all`).
+
+The page's right panel has three tabs:
+- **Changes:** for the open hosted session, its uncommitted files, its branch against `main` with commits, and
+  what each busy stretch changed. The host snapshots the folder as a git tree before and after each stretch, through
+  a throwaway index, so commits and your own edits don't blur it. Click a file for its diff.
+- **Tasks:** open tasks per agent with the files they hold.
+- **Approvals:** every pending push, try and permission ask, with the same buttons as in the chat.
+
+**Side chat** on a hosted session opens a read-only fork beside it, nested under it in the sidebar: Claude forks the
+conversation, Codex forks the thread (read-only sandbox, not saved), and ACP engines start a new session from a short
+summary. A side chat holds no token or locks, can't post to rooms or push, and is refused any edit or command;
+**Send to main** passes its last answer to the main session, and **Close** ends it. Plan limits per engine (from
+Claude and Codex) show in the sidebar.
 
 Close any app window you had open for that agent: the hub hands a hosted agent's messages only to the host, and the
 app's crewroom hook steps aside for it.

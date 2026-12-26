@@ -136,6 +136,33 @@
         #unlock-banner { margin: 0 8px 4px; padding: 6px 8px; border-radius: 4px; background: #2A2418; border: 1px solid #6B4E1F; color: #F0B35A; font-size: 0.85em; }
         #unlock-banner button { padding: 2px 8px; font-size: 0.9em; margin-left: 6px; }
 
+        /* Right panel: Changes (the open hosted session's worktree), Tasks, Approvals. */
+        #panel { width: 320px; flex-shrink: 0; border-left: 1px solid #2A2A2A; background: #181818; display: flex; flex-direction: column; min-height: 0; }
+        #panel-tabs { display: flex; border-bottom: 1px solid #2A2A2A; }
+        #panel-tabs button { flex: 1; border: none; border-radius: 0; background: transparent; color: #999; padding: 9px 4px; font-size: 0.85em; }
+        #panel-tabs button.on { color: #FFF; box-shadow: inset 0 -2px 0 #4A90E2; }
+        #panel-tabs .count { background: #F0B35A; color: #222; border-radius: 8px; padding: 0 5px; margin-left: 4px; font-size: 0.85em; }
+        #panel-body { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; overflow-wrap: anywhere; padding: 10px 12px; font-size: 0.88em; }
+        #panel-body h3 { font-size: 0.75em; text-transform: uppercase; letter-spacing: 0.05em; color: #888; margin: 12px 0 6px; font-weight: normal; }
+        .pf { display: flex; gap: 6px; padding: 2px 4px; border-radius: 3px; cursor: pointer; font-family: Consolas, monospace; font-size: 0.92em; }
+        .pf:hover { background: #242424; }
+        .pf .code { width: 2.2em; color: #F0B35A; flex-shrink: 0; }
+        .pf .name { flex: 1; overflow-wrap: anywhere; }
+        .pf .add { color: #81C784; } .pf .del { color: #E57373; }
+        .turn-head { color: #AAA; margin-top: 8px; }
+        .card { border: 1px solid #333; border-radius: 6px; padding: 8px; margin-bottom: 8px; background: #1E1E1E; }
+        .card .kind { font-size: 0.75em; text-transform: uppercase; color: #F0B35A; letter-spacing: 0.05em; }
+        .card .what { font-family: Consolas, monospace; font-size: 0.85em; color: #CCC; margin: 4px 0 6px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 9em; overflow: auto; }
+        .card .row button { padding: 3px 8px; font-size: 0.85em; }
+        .card button.go { background: #2E5E3A; border-color: #3F8A52; color: #E8FFE8; }
+        #diff-view { border-top: 1px solid #2A2A2A; max-height: 45%; overflow: auto; background: #111; }
+        #diff-view .bar { position: sticky; top: 0; background: #1A1A1A; padding: 4px 8px; display: flex; gap: 6px; align-items: center; font-size: 0.8em; color: #AAA; }
+        #diff-view pre { margin: 0; padding: 6px 8px; font-size: 0.78em; line-height: 1.35; }
+        #diff-view .a { color: #81C784; } #diff-view .d { color: #E57373; } #diff-view .h { color: #64B5F6; }
+        .limit-row { display: flex; gap: 6px; padding: 3px 8px; font-size: 0.85em; color: #BBB; }
+        .limit-row.high { color: #F0B35A; }
+        @media (max-width: 860px) { #panel { display: none; } }
+
         /* Narrow windows: the sidebar sits above the chat and scrolls on its own. */
         @media (max-width: 700px) {
             body { flex-direction: column; }
@@ -156,6 +183,10 @@
                 <div class="section-title">Hosted sessions</div>
                 <div id="sessions"></div>
             </div>
+            <div class="section" id="limits-section" hidden>
+                <div class="section-title">Plan limits</div>
+                <div id="limits"></div>
+            </div>
             <div class="section">
                 <div class="section-title"><span class="grow">Rooms</span><button id="add-room" title="New room">+</button></div>
                 <div class="row" id="new-room-row" hidden>
@@ -164,7 +195,7 @@
                 <div id="rooms"></div>
             </div>
             <div class="section">
-                <div class="section-title">Agents</div>
+                <div class="section-title"><span class="grow">Agents</span><button id="agent-token" title="Give an outside app (an IDE agent) its agent token">Token</button></div>
                 <div id="agents"></div>
             </div>
             <div class="section">
@@ -195,6 +226,9 @@
         <div id="session-view" hidden>
             <div id="session-header" class="row">
                 <div class="grow"><b id="session-name"></b><span class="pill" id="session-state"></span><span class="pill" id="session-cache" hidden></span><span class="pill" id="session-limits" hidden></span></div>
+                <button id="session-side" title="Open a read-only fork of this session to ask something on the side">Side chat</button>
+                <button id="session-tomain" hidden title="Send the side chat's last answer to the main session as a message">Send to main</button>
+                <button id="session-close" hidden title="Close this side chat (it is not kept)">Close</button>
                 <button id="session-stop" title="Interrupt the current turn">Stop</button>
             </div>
             <div id="session-events"></div>
@@ -207,6 +241,16 @@
             </div>
         </div>
     </main>
+
+    <aside id="panel">
+        <div id="panel-tabs">
+            <button data-tab="changes">Changes</button>
+            <button data-tab="tasks">Tasks</button>
+            <button data-tab="approvals">Approvals</button>
+        </div>
+        <div id="panel-body"></div>
+        <div id="diff-view" hidden></div>
+    </aside>
 
     <script>
         // Your name in the chatroom. The hub skips desktop toasts for your own messages.
@@ -561,17 +605,30 @@
             $('sessions-section').hidden = !sessionRows.length;
             const list = $('sessions');
             list.replaceChildren();
-            for (const s of sessionRows) {
+            // Side chats sit right under the session they were forked from.
+            const ordered = [];
+            for (const s of sessionRows.filter((r) => !r.parent)) ordered.push(s, ...sessionRows.filter((r) => r.parent === s.id));
+            ordered.push(...sessionRows.filter((r) => r.parent && !sessionRows.some((x) => x.id === r.parent)));
+            for (const s of ordered) {
                 const asks = sessionAsks.filter((a) => a.session === s.id).length;
                 const dot = { idle: 'on', working: 'busy', waiting: 'stuck', starting: 'busy' }[s.state] || '';
                 const row = el('div', { className: 'item session-item' + (s.id === currentSession ? ' active' : ''), title: `${s.engine} · ${s.model || ''} · ${s.folder || ''}` },
-                    el('span', { className: 'dot ' + dot }), el('span', { textContent: s.agent }), el('span', { className: 'sub', textContent: `${s.engine} · ${s.state || ''}` }));
+                    el('span', { className: 'dot ' + dot }), el('span', { textContent: s.parent ? '└ side chat' : s.agent }), el('span', { className: 'sub', textContent: `${s.parent ? '' : s.engine + ' · '}${s.state || ''}` }));
+                if (s.parent) row.style.paddingLeft = '22px';
                 if (asks) row.append(el('span', { className: 'badge', textContent: `${asks} ask${asks === 1 ? '' : 's'}` }));
                 row.onclick = () => openSession(s.id);
                 list.append(row);
             }
+            showLimits();
+            if (openWhenReady && sessionRows.some((r) => r.id === openWhenReady)) { const id = openWhenReady; openWhenReady = null; openSession(id); return; }
             const s = currentSession && sessionRows.find((r) => r.id === currentSession);
-            if (s) { $('session-name').textContent = `${s.agent} · ${s.engine}${s.model ? ' · ' + s.model : ''}`; $('session-state').textContent = s.state || ''; }
+            if (s) {
+                $('session-name').textContent = `${s.parent ? 'side chat · ' : ''}${s.agent} · ${s.engine}${s.model ? ' · ' + s.model : ''}`;
+                $('session-state').textContent = s.state || '';
+                $('session-side').hidden = Boolean(s.parent);
+                $('session-tomain').hidden = $('session-close').hidden = !s.parent;
+                $('session-input').placeholder = s.parent ? 'Ask on the side (read-only: it changes nothing and posts nowhere)' : 'Type to this session directly (not posted to a room)';
+            }
         }
 
         async function openSession(id) {
@@ -589,10 +646,16 @@
             await showSessions();
             showRooms();
             try { const { events } = await api(`/sessions/${encodeURIComponent(id)}/events`); for (const e of events) addEvent(id, e); } catch (err) { console.error(err); }
+            if (panelTab === 'tasks') panelTab = 'changes';
+            $('diff-view').hidden = true;
+            showPanel();
             $('session-input').focus();
         }
 
+        const lastText = {};
+        let openWhenReady = null;
         function addEvent(session, e) {
+            if (e.kind === 'text') lastText[session] = e.text;
             if (session !== currentSession || e.seq <= (lastSeq[session] || 0)) return;
             lastSeq[session] = e.seq;
             const box = $('session-events');
@@ -612,6 +675,7 @@
                 $('session-limits').hidden = false;
                 $('session-limits').textContent = `5h ${pct(e.five_hour)} · week ${pct(e.seven_day)}`;
             } else if (e.kind === 'state') $('session-state').textContent = e.state;
+            else if (e.kind === 'turn_diff') node = el('div', { className: 'ev ev-meta', textContent: `— changed ${e.files.length} file${e.files.length === 1 ? '' : 's'}: ${e.files.slice(0, 6).map((f) => f.file).join(', ')}${e.files.length > 6 ? '…' : ''} (see Changes)` });
             else if (e.kind === 'error') node = el('div', { className: 'ev ev-error', textContent: `Error: ${e.text}` });
             else if (e.kind === 'permission_ask') {
                 node = el('div', { className: 'ev ask' });
@@ -643,15 +707,180 @@
         }
         $('session-send').onclick = sendToSession;
         $('session-input').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendToSession(); } });
+        // An outside app's token: shown once, for its MCP server's env. Hosted agents get theirs from crewroom.
+        $('agent-token').onclick = async () => {
+            const agent = (prompt('Agent token for which outside agent? (its crewroom name, e.g. cursor)') || '').trim();
+            if (!agent) return;
+            if (!confirm(`Issue a new token for ${agent}? An earlier one stops working.`)) return;
+            try {
+                const { token, mode } = await api(`/agents/${encodeURIComponent(agent)}/token`, 'POST', {});
+                prompt(`Put this in ${agent}'s crewroom MCP server env as CREWROOM_AGENT_TOKEN, then restart that app. It is shown only now.${mode === 'enforce' ? ' Agent tokens are enforced: until the app has it, its posts are refused.' : ''}`, token);
+            } catch (err) { alert(err.message); }
+        };
+        $('session-side').onclick = async () => {
+            if (!currentSession) return;
+            try { const { id } = await api(`/sessions/${encodeURIComponent(currentSession)}/side`, 'POST', {}); openWhenReady = id; } catch (err) { alert(err.message); }
+        };
+        $('session-close').onclick = async () => {
+            const s = sessionRows.find((r) => r.id === currentSession);
+            if (!s?.parent) return;
+            try { await api(`/sessions/${encodeURIComponent(s.id)}/close`, 'POST', {}); openSession(s.parent); } catch (err) { alert(err.message); }
+        };
+        $('session-tomain').onclick = async () => {
+            const s = sessionRows.find((r) => r.id === currentSession);
+            const text = s && lastText[s.id];
+            if (!s?.parent || !text) { alert('The side chat has not answered yet.'); return; }
+            try { await api(`/sessions/${encodeURIComponent(s.parent)}/input`, 'POST', { text: `From a side chat I had about this session:\n\n${text}` }); openSession(s.parent); } catch (err) { alert(err.message); }
+        };
         $('session-stop').onclick = async () => { if (!currentSession) return; try { await api(`/sessions/${encodeURIComponent(currentSession)}/interrupt`, 'POST', {}); } catch (err) { alert(err.message); } };
 
         const sessionFeed = new EventSource('/session-events');
         sessionFeed.onmessage = (m) => {
             let f; try { f = JSON.parse(m.data); } catch { return; }
-            if (f.type === 'event') { addEvent(f.session, f.event); if (['state', 'permission_ask', 'permission_done'].includes(f.event.kind)) showSessions(); }
+            if (f.type === 'event') {
+                addEvent(f.session, f.event);
+                if (['state', 'permission_ask', 'permission_done', 'limits'].includes(f.event.kind)) showSessions();
+                if (['permission_ask', 'permission_done', 'turn_diff'].includes(f.event.kind)) showPanel();
+            }
             if (f.type === 'session' || f.type === 'asks') showSessions();
+            if (f.type === 'session_gone') { const gone = sessionRows.find((r) => r.id === f.session); if (f.session === currentSession && gone?.parent) openSession(gone.parent); else showSessions(); }
         };
         setInterval(checkLock, 15000);
+
+        // Plan limits per engine, from the latest limits each hosted session reported (Claude and Codex report them).
+        function showLimits() {
+            const byEngine = new Map();
+            for (const s of sessionRows) if (s.limits && (!byEngine.has(s.engine) || (s.limits.at || 0) > (byEngine.get(s.engine).at || 0))) byEngine.set(s.engine, s.limits);
+            const box = $('limits');
+            box.replaceChildren();
+            const pct = (w) => (w && w.utilization != null ? Math.round(w.utilization * 100) : null);
+            for (const [engine, l] of byEngine) {
+                const five = pct(l.five_hour), week = pct(l.seven_day);
+                const high = Math.max(five ?? 0, week ?? 0) >= 90;
+                box.append(el('div', { className: 'limit-row' + (high ? ' high' : ''), title: 'Latest reading from a hosted session on this engine' },
+                    el('span', { className: 'grow', textContent: engine }), el('span', { textContent: `5h ${five ?? '?'}% · week ${week ?? '?'}%` })));
+            }
+            $('limits-section').hidden = !byEngine.size;
+        }
+
+        // The right panel. Changes needs an open hosted session; Tasks and Approvals work anywhere.
+        let panelTab = localStorage.getItem('crewroom-panel') || 'approvals';
+        for (const b of document.querySelectorAll('#panel-tabs button')) b.onclick = () => { panelTab = b.dataset.tab; localStorage.setItem('crewroom-panel', panelTab); $('diff-view').hidden = true; showPanel(); };
+        let panelBusy = false;
+        async function showPanel() {
+            if (panelBusy) return;
+            panelBusy = true;
+            try {
+                for (const b of document.querySelectorAll('#panel-tabs button')) b.classList.toggle('on', b.dataset.tab === panelTab);
+                const { approvals } = await api('/approvals');
+                const tab = document.querySelector('#panel-tabs [data-tab="approvals"]');
+                tab.replaceChildren('Approvals', ...(approvals.length ? [el('span', { className: 'count', textContent: String(approvals.length) })] : []));
+                const body = el('div');
+                if (panelTab === 'approvals') renderApprovals(body, approvals);
+                else if (panelTab === 'tasks') await renderTasks(body);
+                else await renderChanges(body);
+                // Leave it alone when nothing changed, so a click never lands on a row being replaced; else keep the scroll.
+                const box = $('panel-body');
+                if (box.dataset.tab === panelTab && box.innerHTML === body.innerHTML) return;
+                box.dataset.tab = panelTab;
+                const top = box.scrollTop;
+                box.replaceChildren(...body.childNodes);
+                box.scrollTop = top;
+            } catch { /* hub restarting */ }
+            finally { panelBusy = false; }
+        }
+        setInterval(() => { if (!document.hidden) showPanel(); }, 5000);
+
+        function renderApprovals(body, approvals) {
+            if (!approvals.length) { body.append(el('div', { className: 'muted', textContent: 'Nothing is waiting for you.' })); return; }
+            for (const a of approvals) {
+                const card = el('div', { className: 'card' });
+                const note = el('span', { className: 'muted' });
+                const act = (label, fn, go) => {
+                    const b = el('button', { textContent: label, className: go ? 'go' : '' });
+                    b.onclick = async () => { try { await fn(); showPanel(); fetchMessages(); } catch (err) { note.textContent = err.message; } };
+                    return b;
+                };
+                const p = a.payload || {};
+                let what = '', buttons = [];
+                if (a.kind === 'push') {
+                    what = p.summary || '';
+                    buttons = [act('Approve push', async () => { if (confirm('Run the push now?')) await api('/push/approve', 'POST', { id: a.message_id }); }, true), act('Decline', () => api('/push/decline', 'POST', {}))];
+                } else if (a.kind === 'try') {
+                    what = (p.summary || '') + (p.check ? `\nCheck: ${p.check}` : '');
+                    buttons = [act('Launch', async () => { await api(`/tries/${a.ref}/launch`, 'POST', {}); note.textContent = 'Opened.'; }, true), act('Looks good', () => api(`/tries/${a.ref}/approve`, 'POST', {})),
+                        act('Needs changes', async () => { const t = prompt(`What should ${a.agent} change?`); if (t && t.trim()) await api(`/tries/${a.ref}/changes`, 'POST', { note: t.trim() }); })];
+                } else if (a.kind === 'tool') {
+                    what = `${p.tool || ''}: ${p.input || ''}`;
+                    buttons = [act('Allow', () => api(`/sessions/${encodeURIComponent(a.session_id)}/permission`, 'POST', { request_id: a.ref, allow: true }), true),
+                        act('Deny', () => api(`/sessions/${encodeURIComponent(a.session_id)}/permission`, 'POST', { request_id: a.ref, allow: false, note: prompt('Why not? (optional, goes to the agent)') || '' }))];
+                }
+                const where = a.kind === 'tool' ? a.session_id : a.room_id;
+                card.append(el('div', { className: 'kind', textContent: `${a.kind} · ${a.agent || ''}${where ? ' · ' + where : ''}` }), el('div', { className: 'what', textContent: what }), el('div', { className: 'row' }, ...buttons, note));
+                body.append(card);
+            }
+        }
+
+        async function renderTasks(body) {
+            const { tasks } = await api('/tasks');
+            if (!tasks.length) { body.append(el('div', { className: 'muted', textContent: 'No open tasks.' })); return; }
+            const byAgent = new Map();
+            for (const t of tasks) byAgent.set(t.agent, [...(byAgent.get(t.agent) || []), t]);
+            for (const [agent, list] of byAgent) {
+                body.append(el('h3', { textContent: `${agent} · ${list.length} open` }));
+                for (const t of list) body.append(el('div', { className: 'card' }, el('div', { textContent: `#${t.id} ${t.summary}` }), el('div', { className: 'what', textContent: t.files.length ? t.files.join('\n') : 'no files claimed' })));
+            }
+        }
+
+        const fileRow = (code, f, onclick) => {
+            const name = f.file || f;
+            const row = el('div', { className: 'pf', title: name }, el('span', { className: 'code', textContent: code }), el('span', { className: 'name', textContent: name }));
+            if (f.added != null) row.append(el('span', { className: 'add', textContent: `+${f.added}` }), el('span', { className: 'del', textContent: `-${f.removed}` }));
+            if (onclick) row.onclick = onclick; else row.style.cursor = 'default';
+            return row;
+        };
+        // A side chat changes nothing: its Changes tab shows the main session it was forked from.
+        const changesSession = () => sessionRows.find((r) => r.id === currentSession)?.parent || currentSession;
+        async function renderChanges(body) {
+            if (!currentSession) { body.append(el('div', { className: 'muted', textContent: 'Open a hosted session on the left to see its changes.' })); return; }
+            const c = await api(`/sessions/${encodeURIComponent(changesSession())}/changes`);
+            const turns = [...(c.turns || [])].reverse();
+            if (!c.git) body.append(el('div', { className: 'muted', textContent: "This session's folder is not a git repository." }));
+            else {
+                body.append(el('div', { className: 'muted', textContent: `${c.branch || '(detached)'}${c.base ? ' vs ' + c.base : ''} · ${c.folder}` }));
+                body.append(el('h3', { textContent: `Uncommitted · ${c.status.length}` }));
+                if (!c.status.length) body.append(el('div', { className: 'muted', textContent: 'Clean.' }));
+                for (const s of c.status) body.append(fileRow(s.code, s.file));
+                if (c.base) {
+                    body.append(el('h3', { textContent: `Committed vs ${c.base} · ${c.vs_base.length} files, ${c.commits.length} commits` }));
+                    for (const f of c.vs_base) body.append(fileRow('', f, () => showDiff({ from: 'base', base: c.base, file: f.file }, `${f.file} vs ${c.base}`)));
+                    for (const line of c.commits) body.append(el('div', { className: 'muted', style: 'font-family: Consolas, monospace; font-size: 0.85em', textContent: line }));
+                }
+            }
+            body.append(el('h3', { textContent: `By turn · ${turns.length}` }));
+            if (!turns.length) body.append(el('div', { className: 'muted', textContent: 'No turn has changed a file yet (since the host started).' }));
+            for (const t of turns) {
+                const when = new Date(t.at).toLocaleTimeString();
+                body.append(el('div', { className: 'turn-head', textContent: `${when} · ${t.files.length} file${t.files.length === 1 ? '' : 's'}` }));
+                for (const f of t.files) body.append(fileRow('', f, () => showDiff({ from: t.from, to: t.to, file: f.file }, `${f.file} · turn at ${when}`)));
+            }
+        }
+
+        async function showDiff(q, title) {
+            const view = $('diff-view');
+            try {
+                const { diff } = await api(`/sessions/${encodeURIComponent(changesSession())}/diff?${new URLSearchParams(q)}`);
+                const pre = el('pre');
+                for (const line of diff.split('\n')) {
+                    const cls = line.startsWith('+') && !line.startsWith('+++') ? 'a' : line.startsWith('-') && !line.startsWith('---') ? 'd' : line.startsWith('@@') ? 'h' : '';
+                    pre.append(el('span', { className: cls, textContent: line + '\n' }));
+                }
+                const close = el('button', { textContent: '×', title: 'Close' });
+                close.onclick = () => { view.hidden = true; };
+                view.replaceChildren(el('div', { className: 'bar' }, el('span', { className: 'grow', textContent: title }), close), pre);
+                view.hidden = false;
+            } catch (err) { alert(err.message); }
+        }
 
         $('send').onclick = sendMessage;
         $('add-room').onclick = () => { $('new-room-row').hidden = !$('new-room-row').hidden; if (!$('new-room-row').hidden) $('new-room').focus(); };
@@ -714,6 +943,7 @@
             showStatus();
             checkLock();
             await showSessions();
+            showPanel();
             if (location.hash.startsWith('#session:')) { openSession(decodeURIComponent(location.hash.slice(9))); return; }
             const wanted = decodeURIComponent(location.hash.slice(1)) || config.default_room || '';
             if (wanted && (roomNames[wanted] || location.hash)) openRoom(wanted, roomNames[wanted] || wanted);
