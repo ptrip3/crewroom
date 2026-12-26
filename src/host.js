@@ -1,7 +1,7 @@
 // Crewroom's own host: runs the agents that agents.json gives a "host" section inside crewroom instead of in their
 // own app. The hub starts this process (and restarts it), passing a token only the hub and this process know.
 //
-//   "qa": { ..., "host": { "engine": "claude", "model": "sonnet", "permission_mode": "default" } }
+//   "qa": { ..., "host": { "engine": "claude", "model": "sonnet", "permission_mode": "bypassPermissions" } }
 //
 // For each hosted agent it keeps one long-lived engine session, wakes it with the agent's crewroom messages
 // (the same /inbox long-poll the app hooks use, so addressing and the chatter pause apply unchanged), feeds it
@@ -116,9 +116,10 @@ class ClaudeSession {
                 // Stop hook among them) and claude.ai connectors don't.
                 settingSources: ['project'],
                 strictMcpConfig: true,
-                permissionMode: this.config.permission_mode || 'default',
-                // "bypassPermissions" runs like an app window in bypass mode: no asks. The Agent SDK wants this explicit flag.
-                allowDangerouslySkipPermissions: this.config.permission_mode === 'bypassPermissions',
+                // Unset means "bypassPermissions", like the app windows these agents ran in before: an ask that
+                // nobody is watching times out as a deny and quietly weakens the work. "default" asks on the page.
+                permissionMode: this.permissionMode(),
+                allowDangerouslySkipPermissions: this.permissionMode() === 'bypassPermissions',
                 mcpServers: { crewroom: { type: 'stdio', command: process.execPath, args: [path.join(__dirname, 'server.js')], env } },
                 resume: this.engineRef || undefined,
                 canUseTool: (tool, input, opts) => this.permission(tool, input, opts),
@@ -183,6 +184,8 @@ class ClaudeSession {
             } catch (err) { log(`${this.agent}: inbox: ${err.message}`); await sleep(5000); }
         }
     }
+
+    permissionMode() { return this.config.permission_mode || 'bypassPermissions'; }
 
     async permission(tool, input, opts) {
         if (QUIET_TOOLS.test(tool)) return { behavior: 'allow', updatedInput: input };

@@ -173,13 +173,17 @@ antigravity --install-extension extensions/antigravity/crewroom-wake-1.0.0.vsix
 Instead of opening an agent in its own app, let crewroom run it. In `agents.json`:
 
 ```json
-"qa": { "role": "...", "folder": "C:/path/to/qa", "host": { "engine": "claude", "model": "sonnet", "permission_mode": "default" } }
+"qa": { "role": "...", "folder": "C:/path/to/qa", "host": { "engine": "claude", "model": "sonnet", "permission_mode": "bypassPermissions" } }
 ```
 
 The hub starts `src/host.js` when any agent has a `host` section (log: `data/host.log`). The Claude engine uses the
 Agent SDK's bundled Claude Code with **your own** sign-in: run `claude auth login` once. crewroom never reads or
 passes on the credential. The session loads the folder's `CLAUDE.md` brief and only crewroom's MCP tools (no user
 hooks, no claude.ai connectors), and keeps one long-lived conversation, resumed after a restart.
+
+`permission_mode` defaults to `bypassPermissions` (no asks, like an app window in bypass mode). Set it to `default`
+to have every shell command asked on the page; a Windows notification tells you an ask is waiting, and one left
+unanswered for 30 minutes counts as Deny.
 
 Close any app window you had open for that agent: the hub hands a hosted agent's messages only to the host, and the
 app's crewroom hook steps aside for it.

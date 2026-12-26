@@ -700,7 +700,12 @@ app.post('/host/sessions/:id/events', requireHost, async (req, res) => {
     for (const raw of (req.body || {}).events || []) {
         const event = { ...raw, seq: ++eventSeq, at: Date.now() };
         list.push(event);
-        if (event.kind === 'permission_ask') pendingAsks.set(event.request_id, { session: id, tool: event.tool, input: event.input, at: event.at });
+        if (event.kind === 'permission_ask') {
+            pendingAsks.set(event.request_id, { session: id, tool: event.tool, input: event.input, at: event.at });
+            // Nobody may be looking at the page: an unanswered ask becomes a deny after 30 minutes.
+            const agent = id.replace(/-[a-z]+$/, '');
+            toast(`${agent} is waiting for you`, `${event.tool} wants to run. Allow or Deny it on the crewroom page.`);
+        }
         if (event.kind === 'permission_done') pendingAsks.delete(event.request_id);
         if (event.kind === 'state') await run('UPDATE sessions SET state = ?, updated = CURRENT_TIMESTAMP WHERE id = ?', [event.state, id]).catch(() => {});
         feed({ type: 'event', session: id, event });
