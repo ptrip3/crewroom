@@ -384,6 +384,21 @@ Phase 2 status (2026-12-26, done): built and tested on a throwaway hub, live on 
 `tries` with wrappers; host-side lock enforcement for Claude and Codex; Claude + Codex limit meters; agent tokens in
 grace mode.
 
+Phase 3 status (2026-12-26): built and tested on a throwaway hub with one agent per CLI; not yet used by a live agent.
+- `AcpSession` in `src/host.js` with three profiles (command, usage style, env to drop). Room wake-ups, replies
+  under the agent's own name with its token, `git push` refused, locked edits refused (Copilot asks first) or
+  reported right after (Cursor and Antigravity edit unasked), resume via `session/load` after a host restart.
+- **agy uses its global MCP list over the session's**: hosted agy got crewroom with `AGENT_ID=antigravity` and posted
+  under that name. Fix: `--gemini-dir data/agy/<agent>` with the user's `config.json` copied in and an empty
+  `mcp_config.json`; the Google sign-in is in the OS keyring, so it still works. A conversation stored under the old
+  folder then fails with "trajectory not found": the host starts a new session and retries once.
+- **Cursor runs the user's `~/.claude/settings.json` hooks** (no setting turns that off) and builds hook wrappers as
+  PowerShell but picks the shell from `SHELL`. A Git Bash `SHELL` inherited from the hub made every edit and shell
+  command fail with "hook error: syntax error near unexpected token '('" (the Phase 0 "hook error"). Fix: drop
+  `SHELL`/`MSYSTEM`/MinGW vars from Cursor's env.
+- Copilot ends the turn when a tool call is refused, and ACP's reject carries no reason, so the agent may not report it.
+- Cache read: Copilot 72%, agy 51–55% on these short turns; Cursor none.
+
 **Phase 3: ACP engines.** One ACP adapter, three profiles (agy, Cursor, Copilot) with per-engine quirks in data,
 not code paths. Hosted Antigravity replaces the VSIX for hosted use.
 

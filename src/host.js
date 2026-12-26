@@ -13,7 +13,8 @@
 // This process never reads or passes on a credential.
 const path = require('path');
 const { spawn } = require('child_process');
-const { HUB, settings, wakeText } = require('./hub-client');
+const fsSync = require('fs');
+const { HUB, DATA, settings, wakeText } = require('./hub-client');
 
 const TOKEN = process.env.CREWROOM_HOST_TOKEN;
 if (!TOKEN) { console.error('host.js is started by the hub (it needs CREWROOM_HOST_TOKEN)'); process.exit(1); }
@@ -113,6 +114,25 @@ class HostedSession {
         try { return (await hub(`/locks?path=${encodeURIComponent(full)}&agent=${encodeURIComponent(this.agent)}`)).held_by; }
         catch (err) { log(`${this.agent}: lock check failed: ${err.message}`); return null; }
     }
+    // Which of these paths another agent's open task holds.
+    async heldPaths(changes) {
+        const held = [];
+        for (const c of changes || []) { const h = await this.lockFor(c.path); if (h) held.push(h); }
+        return held;
+    }
+
+    // An engine that edits without asking can only be caught afterwards:
+    // the room hears about it and the page shows it.
+    async afterEdit(item) {
+        // Only files that are really there now: an engine can report an edit as finished when its own checks stopped it.
+        const real = (item.changes || []).filter((c) => fsSync.existsSync(path.resolve(agentFolder(this.agent), String(c.path || ''))));
+        const held = await this.heldPaths(real);
+        if (!held.length) return;
+        const text = held.map((h) => this.lockText(h)).join(' ');
+        this.send({ kind: 'error', text: `Edited a locked file: ${text}` });
+        await hub('/host/notice', 'POST', { text: `${held.map((h) => h.agent).filter((v, i, a) => a.indexOf(v) === i).join(', ')}: ${this.agent} just edited a file your open task holds. ${text}` }).catch(() => {});
+    }
+
     lockText(held) { return `${held.file} is in task #${held.task}, which belongs to ${held.agent}. Leave it to them, or ask the lead to move the task.`; }
 
     async register(state, engineRef) {
@@ -437,23 +457,6 @@ class CodexSession extends HostedSession {
         }
     }
 
-    // Which of these paths another agent's open task holds.
-    async heldPaths(changes) {
-        const held = [];
-        for (const c of changes || []) { const h = await this.lockFor(c.path); if (h) held.push(h); }
-        return held;
-    }
-
-    // With approvals off Codex applies a patch without asking, so a locked file can only be caught afterwards:
-    // the room hears about it and the page shows it.
-    async afterEdit(item) {
-        const held = await this.heldPaths(item.changes);
-        if (!held.length) return;
-        const text = held.map((h) => this.lockText(h)).join(' ');
-        this.send({ kind: 'error', text: `Edited a locked file: ${text}` });
-        await hub('/host/notice', 'POST', { text: `${held.map((h) => h.agent).filter((v, i, a) => a.indexOf(v) === i).join(', ')}: ${this.agent} just edited a file your open task holds. ${text}` }).catch(() => {});
-    }
-
     // Codex asks before a command or a file change (only when its approval policy says to).
     async serverRequest(msg) {
         const p = msg.params || {};
@@ -486,7 +489,235 @@ class CodexSession extends HostedSession {
     }
 }
 
-const ENGINES = { claude: ClaudeSession, codex: CodexSession };
+// ACP engines (Antigravity, Cursor, Copilot): one client, the differences are data. NDJSON JSON-RPC 2.0 over stdio:
+// initialize → session/new (or session/load by stored id) → session/prompt per turn; session/cancel for Stop;
+// session/request_permission answered here after the lock and push checks (with no asks, the answer is Allow).
+const home = require('os').homedir();
+const newestDir = (dir) => { try { return fsSync.readdirSync(dir).filter((d) => fsSync.statSync(path.join(dir, d)).isDirectory()).sort().pop() || null; } catch { return null; } };
+const ACP_PROFILES = {
+    // Antigravity CLI. Usage is per turn, input excluding the cached part. agy prefers its own global MCP list
+    // (~/.gemini/config/mcp_config.json) to the session's, so a global crewroom entry would post under the wrong name
+    // and without the token: each hosted agent gets its own --gemini-dir under data/agy with the user's settings
+    // (config.json, copied fresh each start) and an empty MCP list. The Google sign-in is in the OS keyring, so it
+    // still applies.
+    antigravity: {
+        command: (agent) => {
+            const dir = path.join(DATA, 'agy', agent);
+            fsSync.mkdirSync(path.join(dir, 'config'), { recursive: true });
+            const userConfig = path.join(home, '.gemini', 'config', 'config.json');
+            if (fsSync.existsSync(userConfig)) fsSync.copyFileSync(userConfig, path.join(dir, 'config', 'config.json'));
+            fsSync.writeFileSync(path.join(dir, 'config', 'mcp_config.json'), '{"mcpServers":{}}\n');
+            return [path.join(home, '.gemini', 'bin', 'agy.exe'), 'acp', '--gemini-dir', dir];
+        },
+        usage: 'turn', inputIncludesCached: false,
+    },
+    // Cursor CLI. Spawned as its bundled node + index.js (agent.cmd goes through PowerShell and breaks stdio).
+    // --trust: the agent folder is trusted for this process; never --yolo. Reports no usage.
+    cursor: {
+        command: () => {
+            const base = path.join(process.env.LOCALAPPDATA || '', 'cursor-agent', 'versions');
+            const ver = newestDir(base);
+            if (!ver) throw new Error(`Cursor CLI not found under ${base}; install it and run "agent login"`);
+            return [path.join(base, ver, 'node.exe'), path.join(base, ver, 'index.js'), '--trust', 'acp'];
+        },
+        usage: 'none',
+        // Cursor writes its hook wrappers (it also runs the user's ~/.claude/settings.json hooks) as PowerShell on
+        // Windows but picks the shell from SHELL; a Git Bash SHELL inherited from the hub makes every edit and command
+        // fail with "hook error: syntax error near unexpected token '('".
+        dropEnv: ['SHELL', 'MSYSTEM', 'MSYSTEM_PREFIX', 'MINGW_PREFIX', 'MINGW_CHOST', 'MSYSTEM_CHOST', 'MSYSTEM_CARCH', 'MINGW_PACKAGE_PREFIX', 'TERM', 'OSTYPE', 'SHLVL'],
+    },
+    // Copilot CLI (npm -g @github/copilot). Usage is cumulative per process, input including the cached part.
+    copilot: {
+        command: () => {
+            const root = process.platform === 'win32'
+                ? require('child_process').execFileSync(process.env.ComSpec || 'cmd.exe', ['/d', '/c', 'npm root -g'], { encoding: 'utf8', windowsHide: true }).trim()
+                : require('child_process').execFileSync('npm', ['root', '-g'], { encoding: 'utf8' }).trim();
+            return [process.execPath, path.join(root, '@github', 'copilot', 'npm-loader.js'), '--acp'];
+        },
+        usage: 'cumulative', inputIncludesCached: true,
+    },
+};
+const QUIET_ACP = /\b(send_message|read_messages|list_rooms|search_notes|read_note|list_skills|get_skill|list_tasks|done_task|ask_to_push|ask_to_try)\b/;
+class AcpSession extends HostedSession {
+    constructor(agent, config) {
+        super(agent, config, config.engine);
+        this.profile = ACP_PROFILES[config.engine];
+        this.queue = [];
+        this.busy = false;
+        this.text = '';
+        this.toolKinds = new Map();
+        this.lastTotals = null;
+    }
+
+    rpcStart() {
+        const [cmd, ...args] = this.config.command ? [].concat(this.config.command) : this.profile.command(this.agent);
+        const env = engineEnv(this.agent);
+        for (const k of this.profile.dropEnv || []) delete env[k];
+        this.child = spawn(cmd, args, { cwd: agentFolder(this.agent), env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+        this.pending = new Map();
+        this.nextId = 1;
+        let buf = '';
+        this.child.stdout.on('data', (d) => {
+            buf += d;
+            let i;
+            while ((i = buf.indexOf('\n')) >= 0) {
+                const line = buf.slice(0, i).trim();
+                buf = buf.slice(i + 1);
+                if (!line) continue;
+                let msg;
+                try { msg = JSON.parse(line); } catch { continue; }
+                if (msg.id !== undefined && !msg.method) {
+                    const p = this.pending.get(msg.id);
+                    this.pending.delete(msg.id);
+                    if (p) msg.error ? p.reject(new Error(msg.error.message || JSON.stringify(msg.error))) : p.resolve(msg.result);
+                } else if (msg.method && msg.id !== undefined) this.clientRequest(msg).catch((err) => { log(`${this.agent}: ${msg.method}: ${err.message}`); this.replyError(msg.id, err.message); });
+                else if (msg.method === 'session/update') this.update(msg.params?.update || {});
+            }
+        });
+        this.child.stderr.on('data', () => { /* the CLIs log progress here; nothing crewroom needs */ });
+        this.child.on('error', (err) => this.failed(err));
+        this.child.on('exit', (code) => this.failed(new Error(`${this.engine} ACP server exited (code ${code})`)));
+    }
+    rpc(method, params) {
+        return new Promise((resolve, reject) => {
+            const id = this.nextId++;
+            this.pending.set(id, { resolve, reject });
+            this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+        });
+    }
+    notify(method, params) { this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n'); }
+    reply(id, result) { this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n'); }
+    replyError(id, message) { this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32601, message } }) + '\n'); }
+
+    mcpServers() {
+        const env = { AGENT_ID: this.agent, CREWROOM_HOSTED: '1', CREWROOM_AGENT_TOKEN: this.agentToken };
+        for (const k of ['CREWROOM_PORT', 'CREWROOM_HOME']) if (process.env[k]) env[k] = process.env[k];
+        return [{ name: 'crewroom', command: process.execPath, args: [path.join(__dirname, 'server.js')], env: Object.entries(env).map(([name, value]) => ({ name, value })) }];
+    }
+
+    async start() {
+        this.engineRef = await this.knownRef();
+        await this.register('starting', this.engineRef);
+        await this.mintToken();
+        this.rpcStart();
+        const init = await this.rpc('initialize', { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: 'crewroom', version: '1' } });
+        const caps = init.agentCapabilities || {};
+        const where = { cwd: agentFolder(this.agent), mcpServers: this.mcpServers() };
+        let resumed = false;
+        if (this.engineRef && (caps.loadSession || caps.sessionCapabilities?.load)) {
+            this.loading = true;
+            resumed = await this.rpc('session/load', { sessionId: this.engineRef, ...where }).then(() => true, (err) => { log(`${this.agent}: session/load failed (${err.message}); starting a new session`); return false; });
+            this.loading = false;
+        }
+        if (!resumed) await this.newSession();
+        await this.register('idle', this.engineRef);
+        this.setState('idle');
+        log(`${this.agent}: ${this.engine} session ready (${resumed ? 'resumed' : 'new'} ${this.engineRef}${this.model ? `, ${this.model}` : ''})`);
+        this.listen();
+    }
+
+    async newSession() {
+        const s = await this.rpc('session/new', { cwd: agentFolder(this.agent), mcpServers: this.mcpServers() });
+        this.engineRef = s.sessionId;
+        this.model = s.models?.currentModelId || this.model;
+        this.lastTotals = null;
+        if (this.config.model && s.models?.availableModels?.some((m) => m.modelId === this.config.model)) {
+            await this.rpc('session/set_model', { sessionId: this.engineRef, modelId: this.config.model }).then(() => { this.model = this.config.model; }, () => {});
+        }
+    }
+
+    sendTurn(text) { this.queue.push(text); this.pump(); }
+    async pump() {
+        if (this.busy || !this.queue.length) return;
+        this.busy = true;
+        const text = this.queue.shift();
+        const started = Date.now();
+        try {
+            const prompt = () => this.rpc('session/prompt', { sessionId: this.engineRef, prompt: [{ type: 'text', text }] });
+            // A loaded session the engine can no longer find (its store moved or was cleared): start fresh, once.
+            const r = await prompt().catch(async (err) => {
+                if (!/not.?found/i.test(err.message)) throw err;
+                log(`${this.agent}: session ${this.engineRef} is gone (${err.message}); starting a new one`);
+                await this.newSession();
+                await this.register(this.state, this.engineRef);
+                return prompt();
+            });
+            this.flushText();
+            this.send({ kind: 'turn_end', outcome: r?.stopReason || 'end_turn', ms: Date.now() - started, usage: this.usage(r?.usage) });
+        } catch (err) {
+            this.flushText();
+            this.send({ kind: 'error', text: clip(err.message, 600) });
+        } finally {
+            this.busy = false;
+            this.turnDone();
+            this.pump();
+        }
+    }
+    interrupt() { if (this.busy) this.notify('session/cancel', { sessionId: this.engineRef }); }
+    close() { try { require('child_process').spawnSync('taskkill', ['/T', '/F', '/PID', String(this.child.pid)], { windowsHide: true }); } catch { /* gone */ } }
+
+    // Cache use for the turn, where the engine reports it.
+    usage(u) {
+        if (!u || this.profile.usage === 'none') return { input: 0, cache_read: 0, cache_write: 0, read_pct: null };
+        let input = u.inputTokens || 0, cached = u.cachedReadTokens || 0, write = u.cachedWriteTokens || 0;
+        if (this.profile.usage === 'cumulative') {
+            const prev = this.lastTotals || { input: 0, cached: 0, write: 0 };
+            this.lastTotals = { input, cached, write };
+            input -= prev.input; cached -= prev.cached; write -= prev.write;
+        }
+        const fresh = this.profile.inputIncludesCached ? Math.max(0, input - cached) : input;
+        const total = fresh + cached + write;
+        return { input: fresh, cache_read: cached, cache_write: write, read_pct: total ? Math.round((100 * cached) / total) : null };
+    }
+
+    flushText() { if (this.text.trim()) this.send({ kind: 'text', text: this.text.trim() }); this.text = ''; }
+
+    // Edited files named by a tool call (ACP "locations", or a path in its raw input).
+    static paths(tc) {
+        const out = (tc.locations || []).map((l) => l.path).filter(Boolean);
+        const raw = tc.rawInput || {};
+        for (const k of ['path', 'file_path', 'filePath', 'target_file', 'TargetFile']) if (typeof raw[k] === 'string') out.push(raw[k]);
+        return [...new Set(out)];
+    }
+
+    update(u) {
+        if (this.loading) return; // session/load replays the old conversation; the page already has it
+        if (u.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text') this.text += u.content.text;
+        else if (u.sessionUpdate === 'tool_call') {
+            this.flushText();
+            this.toolKinds.set(u.toolCallId, u);
+            this.send({ kind: 'tool', id: u.toolCallId, tool: u.kind || 'tool', input: clip(u.title || u.rawInput || '', 300) });
+        } else if (u.sessionUpdate === 'tool_call_update') {
+            const tc = { ...(this.toolKinds.get(u.toolCallId) || {}), ...u };
+            this.toolKinds.set(u.toolCallId, tc);
+            if (u.status === 'failed') this.send({ kind: 'tool_result', id: u.toolCallId, error: true, text: clip(JSON.stringify(u.rawOutput || u.content || 'failed'), 300) });
+            if (u.status === 'completed' && tc.kind === 'edit' && !this.permissionChecked?.has(u.toolCallId)) this.afterEdit({ changes: AcpSession.paths(tc).map((p) => ({ path: p })) }).catch(() => {});
+            if (u.status === 'completed' || u.status === 'failed') this.toolKinds.delete(u.toolCallId);
+        }
+    }
+
+    async clientRequest(msg) {
+        if (msg.method !== 'session/request_permission') return this.replyError(msg.id, 'not supported by crewroom');
+        const tc = msg.params?.toolCall || {};
+        const full = { ...(this.toolKinds.get(tc.toolCallId) || {}), ...tc };
+        const options = msg.params?.options || [];
+        const pick = (allow) => options.find((o) => o.kind === (allow ? 'allow_once' : 'reject_once')) || options.find((o) => (allow ? /^allow/ : /^reject/).test(o.kind)) || options[0];
+        const answer = (allow) => this.reply(msg.id, { outcome: { outcome: 'selected', optionId: pick(allow).optionId } });
+        const what = `${full.title || ''} ${JSON.stringify(full.rawInput || {})}`;
+        (this.permissionChecked ||= new Set()).add(tc.toolCallId);
+        if (full.kind === 'execute' && PUSH_COMMAND.test(what)) { this.send({ kind: 'error', text: 'Refused a git push: crewroom agents use ask_to_push.' }); return answer(false); }
+        if (full.kind === 'edit') {
+            const held = await this.heldPaths(AcpSession.paths(full).map((p) => ({ path: p })));
+            if (held.length) { this.send({ kind: 'error', text: `Refused an edit: ${held.map((x) => this.lockText(x)).join(' ')}` }); return answer(false); }
+        }
+        if (this.permissionMode() === 'bypassPermissions' || QUIET_ACP.test(what)) return answer(true);
+        const res = await this.ask(full.kind || 'tool', full.title || clip(full.rawInput || '', 300), full.title);
+        answer(res.allow);
+    }
+}
+for (const name of Object.keys(ACP_PROFILES)) ACP_PROFILES[name].Engine = AcpSession;
+
+const ENGINES = { claude: ClaudeSession, codex: CodexSession, antigravity: AcpSession, cursor: AcpSession, copilot: AcpSession };
 const sessions = new Map();
 
 async function main() {

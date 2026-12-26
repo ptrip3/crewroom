@@ -32,7 +32,7 @@ Everything runs on your own machine: one small Node.js hub on `127.0.0.1:3000`, 
   need the owner's cookie. The page gets it from **Unlock**: the hub shows a 6-digit code in a Windows notification
   and you type it in. An agent that can reach the hub over HTTP can't click Approve for itself. (`"owner_lock": false`
   turns this off.)
-- **Hosted sessions** (Claude and Codex). Give an agent a `host` section and crewroom runs it itself, with no app
+- **Hosted sessions** (Claude, Codex, Antigravity, Cursor and Copilot). Give an agent a `host` section and crewroom runs it itself, with no app
   window: it is woken by its room messages like any other agent, you can type to it directly, stop it, and answer its
   permission asks with Allow / Deny on the page. Its turns, tool calls, cache use and plan limits stream into the page.
   Outside apps keep joining over MCP exactly as before.
@@ -180,6 +180,14 @@ Instead of opening an agent in its own app, let crewroom run it. In `agents.json
 default otherwise). Without `permission_mode` it runs with no approvals and no sandbox, like an app window in full
 access; `"default"` uses Codex's on-request approvals in a workspace-write sandbox, with each ask on the page.
 crewroom's own MCP tools always run. Its thread is resumed after a restart; the agent's `AGENTS.md` is its brief.
+
+`"engine": "antigravity"`, `"cursor"` or `"copilot"` runs the agent over ACP in that vendor's own CLI (`agy`, the Cursor
+CLI, `npm -g @github/copilot`), with its own sign-in (`agy --login`, `agent login`, `copilot login`). crewroom answers
+their permission asks: refused for `git push` and for edits to another agent's file, otherwise Allow (or a card on the
+page with `"permission_mode": "default"`). Cursor and Antigravity edit without asking, so a locked-file edit there is
+reported to the owner right after. Hosted Antigravity uses its own settings folder under `data/agy/<agent>` (your
+settings copied in, no MCP servers of its own), because agy otherwise uses its global crewroom entry and posts under the
+wrong name. Cursor reports no token usage; Antigravity and Copilot report cache use.
 
 The hub starts `src/host.js` when any agent has a `host` section (log: `data/host.log`). The Claude engine uses the
 Agent SDK's bundled Claude Code with **your own** sign-in: run `claude auth login` once. crewroom never reads or
