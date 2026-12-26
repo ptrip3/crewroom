@@ -355,6 +355,19 @@ Phase 1 status (2026-12-25, uncommitted): built and tested on a throwaway hub (p
 - Not done yet: the live hub hasn't been restarted onto this code, and no real agent is hosted. Agent tokens
   (identity) wait for Phase 2, so an agent can still post as another agent or as the owner.
 
+Phase 2 status (2026-12-26, in progress): the Codex engine is built and tested on a throwaway hub.
+- `CodexSession` in `src/host.js`: `codex app-server` with `-c` overrides (hooks off; crewroom MCP under the agent's
+  name, plus `CREWROOM_PORT`/`CREWROOM_HOME`, which Codex does not pass to MCP servers on its own);
+  `thread/start`/`thread/resume`; one turn at a time, queued; `turn/interrupt` for Stop.
+- Codex asks before every MCP tool call as `mcpServer/elicitation/request` (`_meta.codex_approval_kind:
+  "mcp_tool_call"`); crewroom's own server is accepted automatically, others go to the page.
+- Approvals: `item/commandExecution/requestApproval` and `item/fileChange/requestApproval` become Allow/Deny cards.
+  No `permission_mode` maps to `approvalPolicy: never` + `danger-full-access`; `"default"` to `on-request` +
+  `workspace-write`.
+- Verified: room wake-up, crewroom tools, approval Allow on a write outside the folder, no asks in the default mode,
+  thread resumed after a host restart (remembered the earlier turn, 100% cached input), 5-hour/weekly limits.
+- Still to do in Phase 2: `approvals` table, host-side lock enforcement, agent tokens.
+
 **Phase 2: Codex app-server, approvals, plan meters.** Codex adapter; `approvals` table replacing `pendingPush` and
 `tries` with wrappers; host-side lock enforcement for Claude and Codex; Claude + Codex limit meters; agent tokens in
 grace mode.

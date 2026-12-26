@@ -32,7 +32,7 @@ Everything runs on your own machine: one small Node.js hub on `127.0.0.1:3000`, 
   need the owner's cookie. The page gets it from **Unlock**: the hub shows a 6-digit code in a Windows notification
   and you type it in. An agent that can reach the hub over HTTP can't click Approve for itself. (`"owner_lock": false`
   turns this off.)
-- **Hosted sessions** (Claude for now). Give an agent a `host` section and crewroom runs it itself, with no app
+- **Hosted sessions** (Claude and Codex). Give an agent a `host` section and crewroom runs it itself, with no app
   window: it is woken by its room messages like any other agent, you can type to it directly, stop it, and answer its
   permission asks with Allow / Deny on the page. Its turns, tool calls, cache use and plan limits stream into the page.
   Outside apps keep joining over MCP exactly as before.
@@ -175,6 +175,11 @@ Instead of opening an agent in its own app, let crewroom run it. In `agents.json
 ```json
 "qa": { "role": "...", "folder": "C:/path/to/qa", "host": { "engine": "claude", "model": "sonnet", "permission_mode": "bypassPermissions" } }
 ```
+
+`"engine": "codex"` runs the agent in `codex app-server` with **your own** `codex login`; `model` is optional (Codex's
+default otherwise). Without `permission_mode` it runs with no approvals and no sandbox, like an app window in full
+access; `"default"` uses Codex's on-request approvals in a workspace-write sandbox, with each ask on the page.
+crewroom's own MCP tools always run. Its thread is resumed after a restart; the agent's `AGENTS.md` is its brief.
 
 The hub starts `src/host.js` when any agent has a `host` section (log: `data/host.log`). The Claude engine uses the
 Agent SDK's bundled Claude Code with **your own** sign-in: run `claude auth login` once. crewroom never reads or

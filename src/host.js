@@ -2,14 +2,17 @@
 // own app. The hub starts this process (and restarts it), passing a token only the hub and this process know.
 //
 //   "qa": { ..., "host": { "engine": "claude", "model": "sonnet", "permission_mode": "bypassPermissions" } }
+//   "codex": { ..., "host": { "engine": "codex" } }
 //
 // For each hosted agent it keeps one long-lived engine session, wakes it with the agent's crewroom messages
 // (the same /inbox long-poll the app hooks use, so addressing and the chatter pause apply unchanged), feeds it
 // what the owner types on the page, and sends the page what happens: text, tool calls, permission asks, usage.
 //
 // Sign-in stays with each vendor's own tool: the Claude engine runs the Agent SDK's bundled Claude Code, which
-// uses the login made with `claude auth login`. This process never reads or passes on a credential.
+// uses the login made with `claude auth login`; the Codex engine runs `codex app-server`, which uses `codex login`.
+// This process never reads or passes on a credential.
 const path = require('path');
+const { spawn } = require('child_process');
 const { HUB, settings, wakeText } = require('./hub-client');
 
 const TOKEN = process.env.CREWROOM_HOST_TOKEN;
@@ -80,29 +83,103 @@ const agentFolder = (agent) => settings().agents?.[agent]?.folder || path.join(s
 const QUIET_TOOLS = /^(Read|Glob|Grep|LS|TodoWrite|mcp__crewroom__(send_message|read_messages|list_rooms|search_notes|read_note|list_skills|get_skill|list_tasks|done_task|ask_to_push|ask_to_try))$/;
 const ASK_TIMEOUT = 30 * 60 * 1000;
 
-class ClaudeSession {
-    constructor(agent, config) {
+// What every hosted session shares, whatever the engine: registering with the hub, state, waking on the agent's
+// crewroom messages when idle, the owner's input / Stop / permission answers, and restarting after a failure.
+class HostedSession {
+    constructor(agent, config, engine) {
         this.agent = agent;
         this.config = config;
-        this.id = `${agent}-claude`;
+        this.engine = engine;
+        this.id = `${agent}-${engine}`;
         this.send = eventSender(this.id);
         this.asks = new Map();
         this.pendingTurns = 0;
         this.idleWaiters = [];
-        this.query = null;
-        this.turns = null;
+        this.model = config.model || null;
     }
 
+    async knownRef() { return (await hub('/host/sessions')).sessions.find((s) => s.id === this.id)?.engine_ref || null; }
+
     async register(state, engineRef) {
-        await hub('/host/sessions', 'POST', { id: this.id, agent: this.agent, engine: 'claude', engine_ref: engineRef, folder: agentFolder(this.agent), model: this.config.model || 'sonnet', state });
+        await hub('/host/sessions', 'POST', { id: this.id, agent: this.agent, engine: this.engine, engine_ref: engineRef, folder: agentFolder(this.agent), model: this.model, state });
     }
 
     setState(state) { this.state = state; this.send({ kind: 'state', state }); }
 
+    // Unset means "bypassPermissions", like the app windows these agents ran in before: an ask that nobody is
+    // watching times out as a deny and quietly weakens the work. "default" asks on the page.
+    permissionMode() { return this.config.permission_mode || 'bypassPermissions'; }
+
+    // One user turn: a wake-up from crewroom or text the owner typed on the page.
+    turn(text, from) {
+        this.send({ kind: 'user', from, text: clip(text, 4000) });
+        this.pendingTurns++;
+        this.setState('working');
+        this.sendTurn(text);
+    }
+
+    turnDone() {
+        this.pendingTurns = Math.max(0, this.pendingTurns - 1);
+        if (!this.pendingTurns) { this.setState('idle'); this.idleWaiters.splice(0).forEach((resolve) => resolve()); }
+    }
+
+    idle() { return this.pendingTurns ? new Promise((resolve) => this.idleWaiters.push(resolve)) : Promise.resolve(); }
+
+    // Waits for crewroom messages meant for this agent whenever the session is idle, like the app hooks do.
+    async listen() {
+        while (!this.stopped) {
+            await this.idle();
+            try {
+                const { messages } = await hub(`/inbox/${encodeURIComponent(this.agent)}?wait=300`);
+                if (messages.length && !this.stopped) this.turn(wakeText(messages), 'crewroom');
+            } catch (err) { log(`${this.agent}: inbox: ${err.message}`); await sleep(5000); }
+        }
+    }
+
+    // Puts a question on the page and waits for Allow / Deny (a deny after 30 minutes with no answer).
+    async ask(tool, input, title, signal) {
+        const requestId = `${this.id}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        this.send({ kind: 'permission_ask', request_id: requestId, tool, input: clip(input, 600), title: title || null });
+        this.setState('waiting');
+        const answer = await new Promise((resolve) => {
+            const timer = setTimeout(() => { this.asks.delete(requestId); resolve({ allow: false, note: 'no answer within 30 minutes' }); }, ASK_TIMEOUT);
+            this.asks.set(requestId, (a) => { clearTimeout(timer); resolve(a); });
+            signal?.addEventListener?.('abort', () => { clearTimeout(timer); this.asks.delete(requestId); resolve({ allow: false, note: 'cancelled' }); });
+        });
+        this.send({ kind: 'permission_done', request_id: requestId, allow: answer.allow, note: answer.note || '' });
+        this.setState(this.pendingTurns ? 'working' : 'idle');
+        return answer;
+    }
+
+    command(c) {
+        if (c.type === 'input') this.turn(c.text, 'owner');
+        else if (c.type === 'interrupt') Promise.resolve(this.interrupt()).catch((err) => log(`${this.agent}: interrupt: ${err.message}`));
+        else if (c.type === 'permission') { const resolve = this.asks.get(c.request_id); this.asks.delete(c.request_id); if (resolve) resolve({ allow: c.allow, note: c.note }); }
+    }
+
+    failed(err) {
+        if (this.stopped) return;
+        log(`${this.agent}: ${err.stack || err.message}`);
+        this.send({ kind: 'error', text: clip(err.message, 600) });
+        this.setState('error');
+        this.stopped = true;
+        try { this.close(); } catch { /* already closed */ }
+        // Start again in a minute, resuming the same conversation.
+        setTimeout(() => {
+            const next = new this.constructor(this.agent, this.config);
+            sessions.set(next.id, next);
+            next.start().catch((e) => next.failed(e));
+        }, 60000);
+    }
+}
+
+// Claude: the Agent SDK's query() in streaming-input mode, one long-lived session (Phase 0: 100% cache read).
+class ClaudeSession extends HostedSession {
+    constructor(agent, config) { super(agent, config, 'claude'); this.model = config.model || 'sonnet'; }
+
     async start() {
         const { query } = await import('@anthropic-ai/claude-agent-sdk');
-        const known = (await hub('/host/sessions')).sessions.find((s) => s.id === this.id);
-        this.engineRef = known?.engine_ref || null;
+        this.engineRef = await this.knownRef();
         await this.register('starting', this.engineRef);
         const env = engineEnv(this.agent);
         this.turns = turnQueue();
@@ -110,14 +187,12 @@ class ClaudeSession {
             prompt: this.turns,
             options: {
                 cwd: agentFolder(this.agent),
-                model: this.config.model || 'sonnet',
+                model: this.model,
                 env,
                 // Project settings only: the folder's CLAUDE.md brief loads; the user's own hooks (crewroom's
                 // Stop hook among them) and claude.ai connectors don't.
                 settingSources: ['project'],
                 strictMcpConfig: true,
-                // Unset means "bypassPermissions", like the app windows these agents ran in before: an ask that
-                // nobody is watching times out as a deny and quietly weakens the work. "default" asks on the page.
                 permissionMode: this.permissionMode(),
                 allowDangerouslySkipPermissions: this.permissionMode() === 'bypassPermissions',
                 mcpServers: { crewroom: { type: 'stdio', command: process.execPath, args: [path.join(__dirname, 'server.js')], env } },
@@ -130,6 +205,10 @@ class ClaudeSession {
         this.read().catch((err) => this.failed(err));
         this.listen();
     }
+
+    sendTurn(text) { this.turns.push(text); }
+    interrupt() { return this.query?.interrupt(); }
+    close() { this.turns?.close(); }
 
     async read() {
         for await (const m of this.query) {
@@ -157,75 +236,188 @@ class ClaudeSession {
                     kind: 'turn_end', outcome: m.subtype, ms: m.duration_ms,
                     usage: { input: u.input_tokens || 0, cache_read: u.cache_read_input_tokens || 0, cache_write: u.cache_creation_input_tokens || 0, read_pct: total ? Math.round(100 * (u.cache_read_input_tokens || 0) / total) : null },
                 });
-                this.pendingTurns = Math.max(0, this.pendingTurns - 1);
-                if (!this.pendingTurns) { this.setState('idle'); this.idleWaiters.splice(0).forEach((resolve) => resolve()); }
+                this.turnDone();
             }
         }
         throw new Error('the engine session ended');
     }
 
-    // One user turn: a wake-up from crewroom or text the owner typed on the page.
-    turn(text, from) {
-        this.send({ kind: 'user', from, text: clip(text, 4000) });
-        this.pendingTurns++;
-        this.setState('working');
-        this.turns.push(text);
-    }
-
-    idle() { return this.pendingTurns ? new Promise((resolve) => this.idleWaiters.push(resolve)) : Promise.resolve(); }
-
-    // Waits for crewroom messages meant for this agent whenever the session is idle, like the app hooks do.
-    async listen() {
-        while (!this.stopped) {
-            await this.idle();
-            try {
-                const { messages } = await hub(`/inbox/${encodeURIComponent(this.agent)}?wait=300`);
-                if (messages.length && !this.stopped) this.turn(wakeText(messages), 'crewroom');
-            } catch (err) { log(`${this.agent}: inbox: ${err.message}`); await sleep(5000); }
-        }
-    }
-
-    permissionMode() { return this.config.permission_mode || 'bypassPermissions'; }
-
     async permission(tool, input, opts) {
         if (QUIET_TOOLS.test(tool)) return { behavior: 'allow', updatedInput: input };
-        const requestId = `${this.id}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-        this.send({ kind: 'permission_ask', request_id: requestId, tool, input: clip(input, 600), title: opts?.title || null });
-        this.setState('waiting');
-        const answer = await new Promise((resolve) => {
-            const timer = setTimeout(() => { this.asks.delete(requestId); resolve({ allow: false, note: 'no answer within 30 minutes' }); }, ASK_TIMEOUT);
-            this.asks.set(requestId, (a) => { clearTimeout(timer); resolve(a); });
-            opts?.signal?.addEventListener?.('abort', () => { clearTimeout(timer); this.asks.delete(requestId); resolve({ allow: false, note: 'cancelled' }); });
-        });
-        this.send({ kind: 'permission_done', request_id: requestId, allow: answer.allow, note: answer.note || '' });
-        this.setState(this.pendingTurns ? 'working' : 'idle');
+        const answer = await this.ask(tool, input, opts?.title, opts?.signal);
         return answer.allow
             ? { behavior: 'allow', updatedInput: input }
             : { behavior: 'deny', message: answer.note ? `The owner declined: ${answer.note}` : 'The owner declined this on the crewroom page.' };
     }
+}
 
-    command(c) {
-        if (c.type === 'input') this.turn(c.text, 'owner');
-        else if (c.type === 'interrupt') this.query?.interrupt().catch((err) => log(`${this.agent}: interrupt: ${err.message}`));
-        else if (c.type === 'permission') { const resolve = this.asks.get(c.request_id); this.asks.delete(c.request_id); if (resolve) resolve({ allow: c.allow, note: c.note }); }
+// Codex: `codex app-server` (JSONL JSON-RPC over stdio), one thread per agent, resumed by its id after a restart
+// (Phase 0: 99.9% cached input on later turns, 93% after resume). Sign-in is Codex's own (`codex login`).
+const tomlString = (s) => JSON.stringify(String(s).replace(/\\/g, '/'));
+class CodexSession extends HostedSession {
+    constructor(agent, config) { super(agent, config, 'codex'); this.queue = []; this.activeTurn = null; }
+
+    rpcStart() {
+        const server = path.join(__dirname, 'server.js');
+        // -c overrides apply to this process only: crewroom's MCP server under this agent's name, and Codex's own
+        // hooks off (crewroom's Stop hook would otherwise long-poll the inbox inside every hosted turn).
+        const args = ['app-server', '-c', 'features.hooks=false',
+            '-c', `mcp_servers.crewroom.command=${tomlString(process.execPath)}`,
+            '-c', `mcp_servers.crewroom.args=[${tomlString(server)}]`,
+            '-c', `mcp_servers.crewroom.env.AGENT_ID=${tomlString(this.agent)}`,
+            '-c', 'mcp_servers.crewroom.env.CREWROOM_HOSTED="1"',
+            // Codex hands an MCP server only the env it is told about, so the hub's port and data folder go explicitly.
+            ...['CREWROOM_PORT', 'CREWROOM_HOME'].filter((k) => process.env[k]).flatMap((k) => ['-c', `mcp_servers.crewroom.env.${k}=${tomlString(process.env[k])}`])];
+        this.child = spawn(this.config.command || 'codex', args, { cwd: agentFolder(this.agent), env: engineEnv(this.agent), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+        this.pending = new Map();
+        this.nextId = 1;
+        let buf = '';
+        this.child.stdout.on('data', (d) => {
+            buf += d;
+            let i;
+            while ((i = buf.indexOf('\n')) >= 0) {
+                const line = buf.slice(0, i).trim();
+                buf = buf.slice(i + 1);
+                if (!line) continue;
+                let msg;
+                try { msg = JSON.parse(line); } catch { continue; }
+                if (msg.id !== undefined && !msg.method) {
+                    const p = this.pending.get(msg.id);
+                    this.pending.delete(msg.id);
+                    if (p) msg.error ? p.reject(new Error(msg.error.message || JSON.stringify(msg.error))) : p.resolve(msg.result);
+                } else if (msg.method && msg.id !== undefined) this.serverRequest(msg).catch((err) => log(`${this.agent}: ${msg.method}: ${err.message}`));
+                else if (msg.method) this.notification(msg);
+            }
+        });
+        this.child.stderr.on('data', (d) => { const s = String(d).trim(); if (s && !/^\s*$/.test(s)) log(`${this.agent} codex: ${clip(s, 300)}`); });
+        this.child.on('error', (err) => this.failed(err));
+        this.child.on('exit', (code) => this.failed(new Error(`codex app-server exited (code ${code})`)));
     }
 
-    failed(err) {
-        log(`${this.agent}: ${err.stack || err.message}`);
-        this.send({ kind: 'error', text: clip(err.message, 600) });
-        this.setState('error');
-        this.stopped = true;
-        try { this.turns?.close(); } catch { /* already closed */ }
-        // Start again in a minute, resuming the same conversation.
-        setTimeout(() => {
-            const next = new ClaudeSession(this.agent, this.config);
-            sessions.set(next.id, next);
-            next.start().catch((e) => next.failed(e));
-        }, 60000);
+    rpc(method, params) {
+        return new Promise((resolve, reject) => {
+            const id = this.nextId++;
+            this.pending.set(id, { resolve, reject });
+            this.child.stdin.write(JSON.stringify({ id, method, params }) + '\n');
+        });
+    }
+    notify(method, params) { this.child.stdin.write(JSON.stringify({ method, params }) + '\n'); }
+    reply(id, result) { this.child.stdin.write(JSON.stringify({ id, result }) + '\n'); }
+    replyError(id, message) { this.child.stdin.write(JSON.stringify({ id, error: { code: -32601, message } }) + '\n'); }
+
+    policy() {
+        return this.permissionMode() === 'bypassPermissions'
+            ? { approvalPolicy: 'never', sandbox: 'danger-full-access' }
+            : { approvalPolicy: 'on-request', sandbox: 'workspace-write' };
+    }
+
+    async start() {
+        this.engineRef = await this.knownRef();
+        await this.register('starting', this.engineRef);
+        this.rpcStart();
+        await this.rpc('initialize', { clientInfo: { name: 'crewroom', version: '1' } });
+        this.notify('initialized', {});
+        const account = await this.rpc('account/read', {}).catch(() => null);
+        const limits = await this.rpc('account/rateLimits/read', {}).catch(() => null);
+        if (limits?.rateLimits) this.limits(limits.rateLimits);
+        const params = { cwd: agentFolder(this.agent), ...this.policy(), ...(this.config.model ? { model: this.config.model } : {}) };
+        let thread = null;
+        if (this.engineRef) thread = await this.rpc('thread/resume', { threadId: this.engineRef, ...params }).catch((err) => { log(`${this.agent}: resume failed (${err.message}); starting a new thread`); return null; });
+        if (!thread) thread = await this.rpc('thread/start', params);
+        this.threadId = thread.thread?.id;
+        this.model = thread.model || this.config.model || null;
+        await this.register('idle', this.threadId);
+        this.setState('idle');
+        const plan = account?.account?.planType || account?.planType;
+        log(`${this.agent}: codex session ready (${plan ? `plan ${plan}, ` : ''}thread ${this.threadId})`);
+        this.listen();
+    }
+
+    // Codex runs one turn at a time per thread: a message that arrives mid-turn waits for the next one.
+    sendTurn(text) { this.queue.push(text); this.pump(); }
+    async pump() {
+        if (this.activeTurn || this.starting || !this.queue.length) return;
+        const text = this.queue.shift();
+        this.starting = true;
+        this.lastUsage = null;
+        this.turnStarted = Date.now();
+        try {
+            const r = await this.rpc('turn/start', { threadId: this.threadId, input: [{ type: 'text', text }] });
+            this.activeTurn = r?.turn?.id || this.activeTurn || 'pending';
+        } catch (err) {
+            this.send({ kind: 'error', text: clip(err.message, 600) });
+            this.turnDone();
+        } finally { this.starting = false; }
+    }
+    interrupt() { if (this.activeTurn && this.activeTurn !== 'pending') return this.rpc('turn/interrupt', { threadId: this.threadId, turnId: this.activeTurn }); }
+    close() { try { this.child?.kill(); } catch { /* gone */ } }
+
+    limits(r) {
+        const win = (w) => (w ? { utilization: (w.usedPercent ?? 0) / 100, resetsAt: w.resetsAt, minutes: w.windowDurationMins } : null);
+        const all = [r.primary, r.secondary].filter(Boolean);
+        this.send({ kind: 'limits', five_hour: win(all.find((w) => w.windowDurationMins <= 600)), seven_day: win(all.find((w) => w.windowDurationMins > 600)) });
+    }
+
+    notification({ method, params }) {
+        if (params?.threadId && this.threadId && params.threadId !== this.threadId) return;
+        const item = params?.item;
+        if (method === 'turn/started') this.activeTurn = params.turn?.id || this.activeTurn;
+        else if (method === 'item/started' && item) {
+            if (item.type === 'commandExecution') this.send({ kind: 'tool', id: item.id, tool: 'shell', input: clip(item.command, 300) });
+            else if (item.type === 'mcpToolCall') this.send({ kind: 'tool', id: item.id, tool: `mcp__${item.server}__${item.tool}`, input: clip(item.arguments ?? {}, 300) });
+            else if (item.type === 'dynamicToolCall') this.send({ kind: 'tool', id: item.id, tool: item.tool, input: clip(item.arguments ?? {}, 300) });
+        } else if (method === 'item/completed' && item) {
+            if (item.type === 'agentMessage' && item.text?.trim()) this.send({ kind: 'text', text: item.text });
+            else if (item.type === 'commandExecution') {
+                const bad = item.status === 'failed' || item.status === 'declined' || (item.exitCode != null && item.exitCode !== 0);
+                this.send({ kind: 'tool_result', id: item.id, error: bad, text: clip(`${item.status}${item.exitCode != null ? ` (exit ${item.exitCode})` : ''}: ${item.aggregatedOutput || ''}`, 300) });
+            } else if (item.type === 'fileChange') {
+                this.send({ kind: 'tool', id: item.id, tool: 'edit', input: clip((item.changes || []).map((c) => `${c.kind?.type || c.kind} ${c.path}`).join(', '), 300) });
+                if (item.status !== 'completed') this.send({ kind: 'tool_result', id: item.id, error: true, text: String(item.status) });
+            } else if (item.type === 'mcpToolCall' || item.type === 'dynamicToolCall') {
+                const bad = item.status === 'failed' || item.success === false || Boolean(item.error);
+                if (bad) this.send({ kind: 'tool_result', id: item.id, error: true, text: clip(item.error?.message || item.status, 300) });
+            }
+        } else if (method === 'thread/tokenUsage/updated') this.lastUsage = params.tokenUsage?.last || null;
+        else if (method === 'account/rateLimits/updated' && params.rateLimits) this.limits(params.rateLimits);
+        else if (method === 'error') this.send({ kind: 'error', text: clip(params?.error?.message || params, 600) });
+        else if (method === 'turn/completed') {
+            const u = this.lastUsage || {};
+            const cached = u.cachedInputTokens || 0;
+            const input = u.inputTokens || 0;
+            this.send({
+                kind: 'turn_end', outcome: params.turn?.status || 'completed', ms: Date.now() - (this.turnStarted || Date.now()),
+                usage: { input: Math.max(0, input - cached), cache_read: cached, cache_write: u.cacheWriteInputTokens || 0, read_pct: input ? Math.round((100 * cached) / input) : null },
+            });
+            this.activeTurn = null;
+            this.turnDone();
+            this.pump();
+        }
+    }
+
+    // Codex asks before a command or a file change (only when its approval policy says to).
+    async serverRequest(msg) {
+        const p = msg.params || {};
+        if (msg.method === 'item/commandExecution/requestApproval') {
+            const answer = await this.ask('shell', p.commandActions?.map((a) => a.command).join(' && ') || p.command || p.reason || '', p.reason);
+            this.reply(msg.id, { decision: answer.allow ? 'accept' : 'decline' });
+        } else if (msg.method === 'item/fileChange/requestApproval') {
+            const answer = await this.ask('edit', p.reason || p.grantRoot || `file change ${p.itemId || ''}`, p.reason);
+            this.reply(msg.id, { decision: answer.allow ? 'accept' : 'decline' });
+        } else if (msg.method === 'mcpServer/elicitation/request') {
+            // Codex asks before an MCP tool call this way. crewroom's own tools always run (as for Claude); another
+            // server's form or URL question goes to the page.
+            if (!this.loggedElicitation) { this.loggedElicitation = true; log(`${this.agent}: first MCP elicitation: ${clip(p, 600)}`); }
+            const allow = p.serverName === 'crewroom' || (await this.ask(`mcp ${p.serverName}`, p.message || p.url || '', p.message)).allow;
+            this.reply(msg.id, { action: allow ? 'accept' : 'decline', content: allow && p.mode !== 'url' ? {} : null, _meta: null });
+        } else {
+            log(`${this.agent}: codex asked ${msg.method}; crewroom does not answer that yet, so it is declined`);
+            this.replyError(msg.id, 'not supported by crewroom');
+        }
     }
 }
 
-const ENGINES = { claude: ClaudeSession };
+const ENGINES = { claude: ClaudeSession, codex: CodexSession };
 const sessions = new Map();
 
 async function main() {
