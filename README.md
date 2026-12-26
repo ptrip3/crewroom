@@ -190,6 +190,13 @@ hooks, no claude.ai connectors), and keeps one long-lived conversation, resumed 
 to have every shell command asked on the page; a Windows notification tells you an ask is waiting, and one left
 unanswered for 30 minutes counts as Deny.
 
+Hosted agents follow the project's task locks: a Claude session can't edit a file in another agent's open task or run
+`git push` (both refused before they happen). A Codex session with approvals off can't be stopped mid-patch, so an
+edit to a locked file is reported to the file's owner in the room right after. Each hosted session also gets an agent
+token, so its posts provably come from it: `"agent_tokens": "enforce"` in agents.json refuses anyone else posting as a
+hosted agent (the default only logs it, in `data/hub.log`). Every push, try and permission decision is kept in the
+`approvals` table (`GET /approvals?status=all`).
+
 Close any app window you had open for that agent: the hub hands a hosted agent's messages only to the host, and the
 app's crewroom hook steps aside for it.
 

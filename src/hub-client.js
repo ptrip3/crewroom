@@ -30,7 +30,9 @@ async function ensureHub() {
 
 async function hubJson(pathAndQuery, options = {}) {
     await ensureHub();
-    const res = await fetch(`${HUB}${pathAndQuery}`, { ...options, headers: { 'Content-Type': 'application/json' } });
+    // A hosted session's MCP server gets its agent token in env; the hub then knows the caller is really that agent.
+    const token = process.env.CREWROOM_AGENT_TOKEN ? { 'x-crewroom-agent': process.env.CREWROOM_AGENT_TOKEN } : {};
+    const res = await fetch(`${HUB}${pathAndQuery}`, { ...options, headers: { 'Content-Type': 'application/json', ...token } });
     const body = await res.json();
     if (!res.ok) throw new Error(body.error || `hub answered ${res.status}`);
     return body;

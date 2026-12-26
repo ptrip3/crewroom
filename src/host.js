@@ -82,6 +82,10 @@ const agentFolder = (agent) => settings().agents?.[agent]?.folder || path.join(s
 // permission mode would ask about comes to the page as Allow / Deny.
 const QUIET_TOOLS = /^(Read|Glob|Grep|LS|TodoWrite|mcp__crewroom__(send_message|read_messages|list_rooms|search_notes|read_note|list_skills|get_skill|list_tasks|done_task|ask_to_push|ask_to_try))$/;
 const ASK_TIMEOUT = 30 * 60 * 1000;
+// Pushing is the owner's decision on the page (ask_to_push), never an agent's shell command. A denylist, so a
+// speed bump rather than a wall: the real guard is that only the hub runs the push command.
+const PUSH_COMMAND = /\bgit(\.exe)?\b[^|;&\n]*\bpush\b/i;
+const EDIT_TOOLS = /^(Edit|Write|MultiEdit|NotebookEdit)$/;
 
 // What every hosted session shares, whatever the engine: registering with the hub, state, waking on the agent's
 // crewroom messages when idle, the owner's input / Stop / permission answers, and restarting after a failure.
@@ -99,6 +103,17 @@ class HostedSession {
     }
 
     async knownRef() { return (await hub('/host/sessions')).sessions.find((s) => s.id === this.id)?.engine_ref || null; }
+
+    // The agent token its crewroom MCP server sends, so the hub knows posts really come from this agent.
+    async mintToken() { this.agentToken = (await hub('/host/tokens', 'POST', { agent: this.agent })).token; }
+
+    // Another agent's open task holding this file, or null. A lookup failure doesn't block the edit.
+    async lockFor(file) {
+        const full = path.resolve(agentFolder(this.agent), String(file || ''));
+        try { return (await hub(`/locks?path=${encodeURIComponent(full)}&agent=${encodeURIComponent(this.agent)}`)).held_by; }
+        catch (err) { log(`${this.agent}: lock check failed: ${err.message}`); return null; }
+    }
+    lockText(held) { return `${held.file} is in task #${held.task}, which belongs to ${held.agent}. Leave it to them, or ask the lead to move the task.`; }
 
     async register(state, engineRef) {
         await hub('/host/sessions', 'POST', { id: this.id, agent: this.agent, engine: this.engine, engine_ref: engineRef, folder: agentFolder(this.agent), model: this.model, state });
@@ -181,6 +196,7 @@ class ClaudeSession extends HostedSession {
         const { query } = await import('@anthropic-ai/claude-agent-sdk');
         this.engineRef = await this.knownRef();
         await this.register('starting', this.engineRef);
+        await this.mintToken();
         const env = engineEnv(this.agent);
         this.turns = turnQueue();
         this.query = query({
@@ -195,7 +211,9 @@ class ClaudeSession extends HostedSession {
                 strictMcpConfig: true,
                 permissionMode: this.permissionMode(),
                 allowDangerouslySkipPermissions: this.permissionMode() === 'bypassPermissions',
-                mcpServers: { crewroom: { type: 'stdio', command: process.execPath, args: [path.join(__dirname, 'server.js')], env } },
+                mcpServers: { crewroom: { type: 'stdio', command: process.execPath, args: [path.join(__dirname, 'server.js')], env: { ...env, CREWROOM_AGENT_TOKEN: this.agentToken } } },
+                // Hooks run in every permission mode (canUseTool doesn't in bypass): file locks and the push rule.
+                hooks: { PreToolUse: [{ hooks: [(input) => this.preToolUse(input)] }] },
                 resume: this.engineRef || undefined,
                 canUseTool: (tool, input, opts) => this.permission(tool, input, opts),
             },
@@ -242,6 +260,23 @@ class ClaudeSession extends HostedSession {
         throw new Error('the engine session ended');
     }
 
+    async preToolUse(input) {
+        const deny = (reason) => {
+            this.send({ kind: 'error', text: `Refused ${input.tool_name}: ${reason}` });
+            return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } };
+        };
+        const tool = input.tool_name;
+        const args = input.tool_input || {};
+        if ((tool === 'Bash' || tool === 'PowerShell') && PUSH_COMMAND.test(String(args.command || ''))) {
+            return deny('crewroom agents never push. Use the ask_to_push tool; the owner approves it on the page and the hub pushes.');
+        }
+        if (EDIT_TOOLS.test(tool)) {
+            const held = await this.lockFor(args.file_path || args.notebook_path);
+            if (held) return deny(this.lockText(held));
+        }
+        return { continue: true };
+    }
+
     async permission(tool, input, opts) {
         if (QUIET_TOOLS.test(tool)) return { behavior: 'allow', updatedInput: input };
         const answer = await this.ask(tool, input, opts?.title, opts?.signal);
@@ -255,7 +290,7 @@ class ClaudeSession extends HostedSession {
 // (Phase 0: 99.9% cached input on later turns, 93% after resume). Sign-in is Codex's own (`codex login`).
 const tomlString = (s) => JSON.stringify(String(s).replace(/\\/g, '/'));
 class CodexSession extends HostedSession {
-    constructor(agent, config) { super(agent, config, 'codex'); this.queue = []; this.activeTurn = null; }
+    constructor(agent, config) { super(agent, config, 'codex'); this.queue = []; this.activeTurn = null; this.changes = new Map(); }
 
     rpcStart() {
         const server = path.join(__dirname, 'server.js');
@@ -266,9 +301,12 @@ class CodexSession extends HostedSession {
             '-c', `mcp_servers.crewroom.args=[${tomlString(server)}]`,
             '-c', `mcp_servers.crewroom.env.AGENT_ID=${tomlString(this.agent)}`,
             '-c', 'mcp_servers.crewroom.env.CREWROOM_HOSTED="1"',
+            // The agent token goes through the environment, not the command line (which any local process can read).
+            // Codex drops *TOKEN* variables from the shells it runs, so the agent's own commands don't see it.
+            '-c', 'mcp_servers.crewroom.env_vars=["CREWROOM_AGENT_TOKEN"]',
             // Codex hands an MCP server only the env it is told about, so the hub's port and data folder go explicitly.
             ...['CREWROOM_PORT', 'CREWROOM_HOME'].filter((k) => process.env[k]).flatMap((k) => ['-c', `mcp_servers.crewroom.env.${k}=${tomlString(process.env[k])}`])];
-        this.child = spawn(this.config.command || 'codex', args, { cwd: agentFolder(this.agent), env: engineEnv(this.agent), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+        this.child = spawn(this.config.command || 'codex', args, { cwd: agentFolder(this.agent), env: { ...engineEnv(this.agent), CREWROOM_AGENT_TOKEN: this.agentToken }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
         this.pending = new Map();
         this.nextId = 1;
         let buf = '';
@@ -314,6 +352,7 @@ class CodexSession extends HostedSession {
     async start() {
         this.engineRef = await this.knownRef();
         await this.register('starting', this.engineRef);
+        await this.mintToken();
         this.rpcStart();
         await this.rpc('initialize', { clientInfo: { name: 'crewroom', version: '1' } });
         this.notify('initialized', {});
@@ -366,12 +405,15 @@ class CodexSession extends HostedSession {
             if (item.type === 'commandExecution') this.send({ kind: 'tool', id: item.id, tool: 'shell', input: clip(item.command, 300) });
             else if (item.type === 'mcpToolCall') this.send({ kind: 'tool', id: item.id, tool: `mcp__${item.server}__${item.tool}`, input: clip(item.arguments ?? {}, 300) });
             else if (item.type === 'dynamicToolCall') this.send({ kind: 'tool', id: item.id, tool: item.tool, input: clip(item.arguments ?? {}, 300) });
+            else if (item.type === 'fileChange') this.changes.set(item.id, item.changes || []);
         } else if (method === 'item/completed' && item) {
             if (item.type === 'agentMessage' && item.text?.trim()) this.send({ kind: 'text', text: item.text });
             else if (item.type === 'commandExecution') {
                 const bad = item.status === 'failed' || item.status === 'declined' || (item.exitCode != null && item.exitCode !== 0);
                 this.send({ kind: 'tool_result', id: item.id, error: bad, text: clip(`${item.status}${item.exitCode != null ? ` (exit ${item.exitCode})` : ''}: ${item.aggregatedOutput || ''}`, 300) });
             } else if (item.type === 'fileChange') {
+                if (item.status === 'completed' && !this.permissionChecked?.has(item.id)) this.afterEdit(item).catch(() => {});
+                this.changes.delete(item.id);
                 this.send({ kind: 'tool', id: item.id, tool: 'edit', input: clip((item.changes || []).map((c) => `${c.kind?.type || c.kind} ${c.path}`).join(', '), 300) });
                 if (item.status !== 'completed') this.send({ kind: 'tool_result', id: item.id, error: true, text: String(item.status) });
             } else if (item.type === 'mcpToolCall' || item.type === 'dynamicToolCall') {
@@ -395,14 +437,41 @@ class CodexSession extends HostedSession {
         }
     }
 
+    // Which of these paths another agent's open task holds.
+    async heldPaths(changes) {
+        const held = [];
+        for (const c of changes || []) { const h = await this.lockFor(c.path); if (h) held.push(h); }
+        return held;
+    }
+
+    // With approvals off Codex applies a patch without asking, so a locked file can only be caught afterwards:
+    // the room hears about it and the page shows it.
+    async afterEdit(item) {
+        const held = await this.heldPaths(item.changes);
+        if (!held.length) return;
+        const text = held.map((h) => this.lockText(h)).join(' ');
+        this.send({ kind: 'error', text: `Edited a locked file: ${text}` });
+        await hub('/host/notice', 'POST', { text: `${held.map((h) => h.agent).filter((v, i, a) => a.indexOf(v) === i).join(', ')}: ${this.agent} just edited a file your open task holds. ${text}` }).catch(() => {});
+    }
+
     // Codex asks before a command or a file change (only when its approval policy says to).
     async serverRequest(msg) {
         const p = msg.params || {};
-        if (msg.method === 'item/commandExecution/requestApproval') {
+        if (msg.method === 'item/commandExecution/requestApproval' && PUSH_COMMAND.test(String(p.command || ''))) {
+            this.send({ kind: 'error', text: 'Refused a git push: crewroom agents use ask_to_push.' });
+            this.reply(msg.id, { decision: 'decline' });
+        } else if (msg.method === 'item/fileChange/requestApproval' && (await this.heldPaths(this.changes.get(p.itemId))).length) {
+            const held = await this.heldPaths(this.changes.get(p.itemId));
+            (this.permissionChecked ||= new Set()).add(p.itemId);
+            this.send({ kind: 'error', text: `Refused an edit: ${held.map((h) => this.lockText(h)).join(' ')}` });
+            this.reply(msg.id, { decision: 'decline' });
+        } else if (msg.method === 'item/commandExecution/requestApproval') {
             const answer = await this.ask('shell', p.commandActions?.map((a) => a.command).join(' && ') || p.command || p.reason || '', p.reason);
             this.reply(msg.id, { decision: answer.allow ? 'accept' : 'decline' });
         } else if (msg.method === 'item/fileChange/requestApproval') {
-            const answer = await this.ask('edit', p.reason || p.grantRoot || `file change ${p.itemId || ''}`, p.reason);
+            (this.permissionChecked ||= new Set()).add(p.itemId);
+            const files = (this.changes.get(p.itemId) || []).map((c) => c.path).join(', ');
+            const answer = await this.ask('edit', files || p.reason || p.grantRoot || `file change ${p.itemId || ''}`, p.reason);
             this.reply(msg.id, { decision: answer.allow ? 'accept' : 'decline' });
         } else if (msg.method === 'mcpServer/elicitation/request') {
             // Codex asks before an MCP tool call this way. crewroom's own tools always run (as for Claude); another

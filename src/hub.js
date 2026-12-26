@@ -35,10 +35,47 @@ db.serialize(() => {
     // Agent sessions crewroom hosts itself (host.js): one row per session, the engine's own id for resuming it.
     db.run(`CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, agent TEXT NOT NULL, engine TEXT NOT NULL, engine_ref TEXT,
         folder TEXT, model TEXT, state TEXT, created DATETIME DEFAULT CURRENT_TIMESTAMP, updated DATETIME DEFAULT CURRENT_TIMESTAMP)`);
+    // Every decision that waits for the owner: a push, a build to try, a hosted session's permission ask. One row each,
+    // kept after it is decided (who, when, how), and it survives a hub restart. /push and /tries read and write it.
+    db.run(`CREATE TABLE IF NOT EXISTS approvals (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, agent TEXT, session_id TEXT,
+        message_id INTEGER, room_id TEXT, ref TEXT, payload TEXT, status TEXT NOT NULL DEFAULT 'pending', decided_by TEXT, decided_at DATETIME,
+        note TEXT, created DATETIME DEFAULT CURRENT_TIMESTAMP)`);
+    // Who an agent is: the hub keeps only a hash of each agent's token. The host mints one per hosted session.
+    db.run('CREATE TABLE IF NOT EXISTS agent_tokens (token_hash TEXT PRIMARY KEY, agent TEXT NOT NULL, source TEXT, issued DATETIME DEFAULT CURRENT_TIMESTAMP)');
 });
 const all = (sql, args) => new Promise((resolve, reject) => db.all(sql, args, (err, rows) => (err ? reject(err) : resolve(rows))));
 const get = (sql, args) => new Promise((resolve, reject) => db.get(sql, args, (err, row) => (err ? reject(err) : resolve(row))));
 const run = (sql, args) => new Promise((resolve, reject) => db.run(sql, args, function (err) { return err ? reject(err) : resolve(this); }));
+
+async function addApproval(a) {
+    const r = await run('INSERT INTO approvals (kind, agent, session_id, message_id, room_id, ref, payload) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        [a.kind, a.agent || null, a.session_id || null, a.message_id || null, a.room_id || null, a.ref || null, a.payload ? JSON.stringify(a.payload) : null]);
+    return r.lastID;
+}
+// Marks pending approvals matching `where` (kind plus ref or id) as decided.
+async function decideApproval(where, status, decidedBy, note) {
+    const keys = Object.keys(where);
+    await run(`UPDATE approvals SET status = ?, decided_by = ?, decided_at = CURRENT_TIMESTAMP, note = ? WHERE status = 'pending' AND ${keys.map((k) => `${k} = ?`).join(' AND ')}`,
+        [status, decidedBy || null, note || null, ...keys.map((k) => where[k])]);
+}
+
+// Agent tokens. A request carrying x-crewroom-agent is that agent, whatever its body says. Grace mode (the default)
+// rewrites a body that claims another agent and logs it; "agent_tokens": "enforce" refuses it, and also refuses a
+// tokenless request that claims a hosted agent (hosted agents always have one). Outside apps without a token keep
+// working in both modes until they are given one.
+const tokenHash = (t) => crypto.createHash('sha256').update(String(t)).digest('hex');
+const tokenAgents = new Map();
+db.all('SELECT token_hash, agent FROM agent_tokens', [], (err, rows) => { for (const r of rows || []) tokenAgents.set(r.token_hash, r.agent); });
+async function mintToken(agent, source) {
+    const token = crypto.randomBytes(32).toString('hex');
+    await run('DELETE FROM agent_tokens WHERE agent = ? AND source = ?', [agent, source]);
+    for (const [hash, who] of tokenAgents) if (who === agent) tokenAgents.delete(hash);
+    const rows = await all('SELECT token_hash FROM agent_tokens WHERE agent = ?', [agent]);
+    for (const r of rows) tokenAgents.set(r.token_hash, agent);
+    await run('INSERT INTO agent_tokens (token_hash, agent, source) VALUES (?, ?, ?)', [tokenHash(token), agent, source]);
+    tokenAgents.set(tokenHash(token), agent);
+    return token;
+}
 
 const app = express();
 app.use(express.json());
@@ -53,6 +90,38 @@ app.use((req, res, next) => {
     const origin = req.headers.origin;
     if (req.method !== 'GET' && req.method !== 'HEAD' && origin && !OWN_HOSTS.has(origin.replace(/^https?:\/\//, '').toLowerCase())) {
         return res.status(403).json({ error: 'requests from other sites are refused' });
+    }
+    next();
+});
+
+// Which body field names the agent acting, per write route.
+function actorField(req) {
+    if (req.method !== 'POST') return null;
+    if (/^\/chat\/[^/]+$/.test(req.path) || req.path === '/push/request') return 'agent_id';
+    if (req.path === '/try' || /^\/tasks\/\d+\/done$/.test(req.path)) return 'agent';
+    if (req.path === '/tasks') return 'assigned_by';
+    if (/^\/tasks\/\d+\/reassign$/.test(req.path)) return 'by';
+    return null;
+}
+const tokenMode = () => (settings().agent_tokens === 'enforce' ? 'enforce' : 'grace');
+app.use((req, res, next) => {
+    const raw = req.headers['x-crewroom-agent'];
+    req.tokenAgent = raw ? tokenAgents.get(tokenHash(raw)) || null : null;
+    if (raw && !req.tokenAgent) {
+        hubLog(`unknown agent token on ${req.method} ${req.path}`);
+        if (tokenMode() === 'enforce') return res.status(401).json({ error: 'unknown agent token' });
+    }
+    const field = actorField(req);
+    const claimed = field && req.body ? req.body[field] : null;
+    if (req.tokenAgent && field && req.body) {
+        if (claimed && claimed !== req.tokenAgent) {
+            hubLog(`${req.tokenAgent}'s token on ${req.method} ${req.path} claimed to be ${claimed}${tokenMode() === 'enforce' ? '; refused' : '; posted as ' + req.tokenAgent}`);
+            if (tokenMode() === 'enforce') return res.status(403).json({ error: `this token belongs to ${req.tokenAgent}, not ${claimed}` });
+        }
+        req.body[field] = req.tokenAgent;
+    } else if (!req.tokenAgent && claimed && settings().agents?.[claimed]?.host?.engine) {
+        hubLog(`${req.method} ${req.path} claimed hosted agent ${claimed} without its token${tokenMode() === 'enforce' ? '; refused' : ''}`);
+        if (tokenMode() === 'enforce') return res.status(403).json({ error: `${claimed} is hosted by crewroom; only its own session can act as it` });
     }
     next();
 });
@@ -310,8 +379,14 @@ const release = () => settings().release || null;
 const owner = () => settings().owner || 'owner';
 const defaultRoom = () => settings().default_room || 'general';
 const people = () => [owner(), 'Human'];
-let pendingPush = null;
 let pushing = false;
+// The open push question, from the approvals table (so it survives a hub restart), in the shape the page knows.
+async function pendingPush() {
+    const row = await get(`SELECT * FROM approvals WHERE kind = 'push' AND status = 'pending' ORDER BY id DESC LIMIT 1`, []);
+    if (!row) return null;
+    const p = JSON.parse(row.payload || '{}');
+    return { approval: row.id, id: row.message_id, room: row.room_id, agent: row.agent, head: p.head, at: Date.parse(row.created + 'Z') };
+}
 const mainHead = () => require('child_process').execFileSync('git', ['-C', release().repo_dir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
 async function postAs(agent, room, content) {
     const inserted = await run('INSERT INTO messages (room_id, agent_id, content) VALUES (?, ?, ?)', [room, agent, content]);
@@ -326,17 +401,19 @@ app.post('/push/request', async (req, res) => {
     if (!release()) return res.status(404).json({ error: 'pushing is not configured (agents.json has no "release" section)' });
     try {
         const row = await postAs(agent_id, room || defaultRoom(), `${owner()}: ready to push.\n${summary}\nUse the Push to GitHub button on this message to approve.`);
-        pendingPush = { id: row.id, room: row.room_id, agent: agent_id, head: mainHead(), at: Date.now() };
+        await decideApproval({ kind: 'push' }, 'replaced', 'hub', 'a newer push question replaced it');
+        await addApproval({ kind: 'push', agent: agent_id, message_id: row.id, room_id: row.room_id, payload: { head: mainHead(), summary } });
         res.json({ status: 'asked', message_id: row.id });
     } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.get('/push', (req, res) => res.json({ pending: pendingPush, pushing }));
+app.get('/push', async (req, res) => res.json({ pending: await pendingPush(), pushing }));
 
 app.post('/push/decline', requireOwner, async (req, res) => {
-    if (!pendingPush) return res.json({ status: 'nothing pending' });
-    const { room, agent } = pendingPush;
-    pendingPush = null;
+    const pending = await pendingPush();
+    if (!pending) return res.json({ status: 'nothing pending' });
+    const { room, agent } = pending;
+    await decideApproval({ id: pending.approval }, 'declined', owner());
     await postAs('hub', room, `${agent}: ${owner()} declined the push on the page. Don't push; ask again when there is something new.`);
     res.json({ status: 'declined' });
 });
@@ -344,12 +421,14 @@ app.post('/push/decline', requireOwner, async (req, res) => {
 app.post('/push/approve', requireOwner, async (req, res) => {
     const id = Number((req.body || {}).id);
     if (pushing) return res.status(409).json({ error: 'a push is already running' });
-    if (!pendingPush || pendingPush.id !== id) return res.status(409).json({ error: 'that push question is no longer pending; ask the agent to ask again' });
-    const { room, agent, head, at } = pendingPush;
-    if (Date.now() - at > 2 * 60 * 60 * 1000) { pendingPush = null; return res.status(409).json({ error: 'the question is over two hours old; ask the agent to ask again' }); }
-    try { if (mainHead() !== head) { pendingPush = null; return res.status(409).json({ error: 'main has changed since the question; ask the agent to ask again with the new summary' }); } }
+    const pending = await pendingPush();
+    if (!pending || pending.id !== id) return res.status(409).json({ error: 'that push question is no longer pending; ask the agent to ask again' });
+    const { room, agent, head, at } = pending;
+    const expire = (note) => decideApproval({ id: pending.approval }, 'expired', 'hub', note);
+    if (Date.now() - at > 2 * 60 * 60 * 1000) { await expire('over two hours old'); return res.status(409).json({ error: 'the question is over two hours old; ask the agent to ask again' }); }
+    try { if (mainHead() !== head) { await expire('main changed'); return res.status(409).json({ error: 'main has changed since the question; ask the agent to ask again with the new summary' }); } }
     catch (err) { return res.status(500).json({ error: err.message }); }
-    pendingPush = null;
+    await decideApproval({ id: pending.approval }, 'approved', owner());
     pushing = true;
     res.json({ status: 'pushing' });
     await postAs('hub', room, `Push approved by ${owner()} on the page; pushing now.`);
@@ -384,9 +463,11 @@ app.post('/try', async (req, res) => {
     try {
         // One open question per developer: a new build replaces the old one.
         await run(`UPDATE tries SET status = 'replaced' WHERE agent = ? AND status = 'open'`, [agent]);
+        await decideApproval({ kind: 'try', agent }, 'replaced', 'hub', 'a newer build replaced it');
         const posted = await postAs(agent, room || defaultRoom(),
             `${owner()}: ${agent} has a build for you to try (not committed yet).\n${summary}${check ? `\nWhat to check: ${check}` : ''}\nUse Launch on this message, then Looks good or Needs changes.`);
         const inserted = await run('INSERT INTO tries (agent, message_id, room_id, program) VALUES (?, ?, ?, ?)', [agent, posted.id, posted.room_id, program]);
+        await addApproval({ kind: 'try', agent, message_id: posted.id, room_id: posted.room_id, ref: String(inserted.lastID), payload: { program, summary, check: check || null } });
         res.json({ id: inserted.lastID, message_id: posted.id });
     } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -423,6 +504,7 @@ app.post('/tries/:id/approve', requireOwner, async (req, res) => {
     try {
         const row = await openTry(req.params.id);
         await run(`UPDATE tries SET status = 'approved' WHERE id = ?`, [row.id]);
+        await decideApproval({ kind: 'try', ref: String(row.id) }, 'approved', owner());
         await postAs(owner(), row.room_id || defaultRoom(), `${row.agent}: looks good (try #${row.id}). Commit it, run the ready check, and add it to Ready for QE.`);
         res.json({ status: 'approved' });
     } catch (err) { res.status(err.status || 500).json({ error: err.message }); }
@@ -434,12 +516,34 @@ app.post('/tries/:id/changes', requireOwner, async (req, res) => {
     try {
         const row = await openTry(req.params.id);
         await run(`UPDATE tries SET status = 'changes' WHERE id = ?`, [row.id]);
+        await decideApproval({ kind: 'try', ref: String(row.id) }, 'changes', owner(), note);
         await postAs(owner(), row.room_id || defaultRoom(), `${row.agent}: needs changes (try #${row.id}): ${note}\nKeep it uncommitted, fix it, rebuild, and ask again with ask_to_try.`);
         res.json({ status: 'changes' });
     } catch (err) { res.status(err.status || 500).json({ error: err.message }); }
 });
 
 const taskRow = (t) => ({ ...t, files: JSON.parse(t.files) });
+
+// Who holds a file: an open task of another agent that lists it. Task files are relative to the project, so an
+// absolute path matches when it ends with one ("C:/x/codex/site-local/a.ps1" matches "site-local/a.ps1").
+async function lockHolder(file, agent) {
+    const want = normFile(file);
+    const rows = (await all(`SELECT * FROM tasks WHERE status = 'open' AND agent <> ?`, [agent || ''])).map(taskRow);
+    for (const t of rows) for (const f of t.files) { const n = normFile(f); if (n && (want === n || want.endsWith('/' + n))) return { task: t.id, agent: t.agent, file: f }; }
+    return null;
+}
+app.get('/locks', async (req, res) => {
+    if (!req.query.path) return res.status(400).json({ error: 'path is required' });
+    try { res.json({ held_by: await lockHolder(req.query.path, req.query.agent || req.tokenAgent) }); } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.get('/approvals', async (req, res) => {
+    try {
+        const status = req.query.status === 'all' ? null : 'pending';
+        const rows = await all(`SELECT * FROM approvals ${status ? 'WHERE status = ?' : ''} ORDER BY id DESC LIMIT 200`, status ? [status] : []);
+        res.json({ approvals: rows.map((r) => ({ ...r, payload: r.payload ? JSON.parse(r.payload) : null })) });
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
 
 app.get('/tasks', async (req, res) => {
     try {
@@ -691,6 +795,18 @@ app.post('/host/sessions', requireHost, async (req, res) => {
         res.json({ session: row });
     } catch (err) { res.status(500).json({ error: err.message }); }
 });
+// A token for a hosted session's crewroom MCP server, so its posts are provably that agent's.
+app.post('/host/tokens', requireHost, async (req, res) => {
+    const agent = (req.body || {}).agent;
+    if (!agent || !hostedAgents().includes(agent)) return res.status(400).json({ error: 'agent must be a hosted agent' });
+    try { res.json({ token: await mintToken(agent, 'host') }); } catch (err) { res.status(500).json({ error: err.message }); }
+});
+// Something the host saw that the room should know (a hosted agent edited a file another agent's task holds).
+app.post('/host/notice', requireHost, async (req, res) => {
+    const { room, text } = req.body || {};
+    if (!text) return res.status(400).json({ error: 'text is required' });
+    try { const row = await postAs('hub', room || defaultRoom(), String(text)); res.json({ message_id: row.id }); } catch (err) { res.status(500).json({ error: err.message }); }
+});
 app.get('/host/sessions', requireHost, async (req, res) => {
     try { res.json({ sessions: await all('SELECT * FROM sessions', []) }); } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -702,11 +818,16 @@ app.post('/host/sessions/:id/events', requireHost, async (req, res) => {
         list.push(event);
         if (event.kind === 'permission_ask') {
             pendingAsks.set(event.request_id, { session: id, tool: event.tool, input: event.input, at: event.at });
+            addApproval({ kind: 'tool', agent: id.replace(/-[a-z]+$/, ''), session_id: id, ref: event.request_id, payload: { tool: event.tool, input: event.input } }).catch(() => {});
             // Nobody may be looking at the page: an unanswered ask becomes a deny after 30 minutes.
             const agent = id.replace(/-[a-z]+$/, '');
             toast(`${agent} is waiting for you`, `${event.tool} wants to run. Allow or Deny it on the crewroom page.`);
         }
-        if (event.kind === 'permission_done') pendingAsks.delete(event.request_id);
+        if (event.kind === 'permission_done') {
+            pendingAsks.delete(event.request_id);
+            const timedOut = /no answer|cancelled/.test(event.note || '');
+            decideApproval({ kind: 'tool', ref: event.request_id }, event.allow ? 'approved' : 'declined', timedOut ? 'timeout' : owner(), event.note).catch(() => {});
+        }
         if (event.kind === 'state') await run('UPDATE sessions SET state = ?, updated = CURRENT_TIMESTAMP WHERE id = ?', [event.state, id]).catch(() => {});
         feed({ type: 'event', session: id, event });
     }

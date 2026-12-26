@@ -355,7 +355,7 @@ Phase 1 status (2026-12-25, uncommitted): built and tested on a throwaway hub (p
 - Not done yet: the live hub hasn't been restarted onto this code, and no real agent is hosted. Agent tokens
   (identity) wait for Phase 2, so an agent can still post as another agent or as the owner.
 
-Phase 2 status (2026-12-26, in progress): the Codex engine is built and tested on a throwaway hub.
+Phase 2 status (2026-12-26, done): built and tested on a throwaway hub, live on the hub since 2026-12-26.
 - `CodexSession` in `src/host.js`: `codex app-server` with `-c` overrides (hooks off; crewroom MCP under the agent's
   name, plus `CREWROOM_PORT`/`CREWROOM_HOME`, which Codex does not pass to MCP servers on its own);
   `thread/start`/`thread/resume`; one turn at a time, queued; `turn/interrupt` for Stop.
@@ -366,7 +366,19 @@ Phase 2 status (2026-12-26, in progress): the Codex engine is built and tested o
   `workspace-write`.
 - Verified: room wake-up, crewroom tools, approval Allow on a write outside the folder, no asks in the default mode,
   thread resumed after a host restart (remembered the earlier turn, 100% cached input), 5-hour/weekly limits.
-- Still to do in Phase 2: `approvals` table, host-side lock enforcement, agent tokens.
+- Approvals: `approvals` table holds every push, try and hosted tool ask with its decision (who, when, note); the
+  open push question lives there, so it survives a hub restart. `/push` and `/tries` are wrappers; `GET /approvals`.
+- Locks: `GET /locks?path=&agent=` (absolute paths match task files by suffix). Claude: a `PreToolUse` hook (runs in
+  bypass mode too, unlike `canUseTool`) refuses Edit/Write/MultiEdit/NotebookEdit on another agent's file and any
+  `git push`. Codex: refused at `fileChange`/`commandExecution` approval when approvals are on; with approvals off
+  Codex applies patches unasked, so a locked-file edit is caught afterwards and the hub tells the holder in the room.
+- Agent tokens: `agent_tokens` (hash only). The host mints one per hosted session; Claude gets it in the MCP env,
+  Codex through `mcp_servers.crewroom.env_vars` (not the command line; Codex's shells drop `*TOKEN*` vars).
+  `x-crewroom-agent` makes the request that agent. Grace (default): a mismatched claim is rewritten and logged, a
+  tokenless claim to be a hosted agent is logged. `"agent_tokens": "enforce"` refuses both. Outside apps without
+  tokens work in both modes until Phase 4 gives them one.
+- Phase 2 is done (2026-12-26). Not covered: the third push guard (invalid `pushurl` in agent worktrees) changes
+  the user's repos, so it waits for the user's go-ahead.
 
 **Phase 2: Codex app-server, approvals, plan meters.** Codex adapter; `approvals` table replacing `pendingPush` and
 `tries` with wrappers; host-side lock enforcement for Claude and Codex; Claude + Codex limit meters; agent tokens in
