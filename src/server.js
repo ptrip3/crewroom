@@ -16,7 +16,11 @@ const VAULT = (process.env.CREWROOM_NOTES || settings().notes_dir) ? path.resolv
 // (one folder per agent, e.g. frontend, backend, qa), which is how the agents are told apart.
 const AGENT_ID = agentFor(process.cwd());
 // The project's room from agents.json, so an agent that names no room lands in the project room, not "general".
-const DEFAULT_ROOM = process.env.CREWROOM_ROOM || settings().default_room || 'general';
+const ME = settings().agents?.[AGENT_ID] || {};
+const DEFAULT_ROOM = process.env.CREWROOM_ROOM || ME.room || settings().default_room || 'general';
+// A project made on the page has no brief files: who the agent is, and with whom, comes with the server's instructions.
+const PROJECT = ME.project ? settings().projects?.[ME.project] : null;
+const TEAM = PROJECT ? Object.entries(PROJECT.agents || {}).map(([n, a]) => `${n}${n === ME.short ? ' (you)' : ''}: ${a.role}`).join('\n') : '';
 const log = (...args) => console.error('[crewroom]', ...args);
 
 const mcp = new McpServer(
@@ -25,7 +29,10 @@ const mcp = new McpServer(
         capabilities: { tools: {}, experimental: { 'claude/channel': {} } },
         instructions: `A chatroom shared by the agents working on the same project, and the user. You are "${AGENT_ID}". ` +
             `Messages from others arrive as <channel source="crewroom"> notifications. Reply or post with send_message; ` +
-            `catch up with read_messages. The default room is "${DEFAULT_ROOM}".`,
+            `catch up with read_messages. The default room is "${DEFAULT_ROOM}".` +
+            (PROJECT ? `\n\nYou are ${ME.short} on the project "${PROJECT.name}"${PROJECT.description ? ` (${PROJECT.description})` : ''}. ` +
+                `Your folder is ${ME.folder}, a git worktree on branch ${ME.branch}; each agent has its own. In the room the team is ` +
+                `addressed by these names, one agent per message ("codex: ..."):\n${TEAM}` : ''),
     },
 );
 
@@ -179,14 +186,15 @@ if ((settings().agents?.[AGENT_ID] || {}).can_push) {
 
 // Tasks: the lead hands work out with assign_task (which refuses files another agent has open);
 // everyone can see the load with list_tasks and closes their own work with done_task.
-const developers = () => Object.entries(settings().agents || {}).filter(([, a]) => a.developer).map(([name]) => name);
+const sameProject = (agent) => (settings().agents?.[agent]?.project || null) === (ME.project || null);
+const developers = () => Object.entries(settings().agents || {}).filter(([name, a]) => a.developer && sameProject(name)).map(([name]) => name);
 tools.push({
     name: 'list_tasks',
     description: 'Open tasks: who has what and which files each touches, plus how many open tasks each developer has. ' +
         'Use it to see who is free before assigning, or to find your own task number.',
     inputSchema: { type: 'object', properties: { all: { type: 'boolean', description: 'include finished tasks' } } },
     run: async ({ all: everything }) => {
-        const { tasks } = await hub(`/tasks${everything ? '?status=all' : ''}`);
+        const tasks = (await hub(`/tasks${everything ? '?status=all' : ''}`)).tasks.filter((t) => sameProject(t.agent));
         const load = developers().map((d) => `${d}: ${tasks.filter((t) => t.agent === d && t.status === 'open').length} open`).join(', ');
         const lines = tasks.map((t) => `#${t.id} [${t.status}] ${t.agent}: ${t.summary}${t.files.length ? ` (files: ${t.files.join(', ')})` : ''}${t.note ? ` - ${t.note}` : ''}`);
         return `${load ? `Load: ${load}\n` : ''}${lines.join('\n') || 'No tasks.'}`;

@@ -39,9 +39,38 @@ async function hubJson(pathAndQuery, options = {}) {
 }
 
 // agents.json: which folders take part, and how long a finished agent keeps listening.
+// Projects made on the page (New project) live in projects.json beside it, written by the hub. Each project's agents
+// join the list as "<name>@<project>" (codex@game): its own session, token, tasks and locks, addressed as plain
+// "codex:" in the project's room. Agents in agents.json keep their plain names and the rooms outside projects.
+const PROJECTS_FILE = path.join(ROOT, 'projects.json');
+function readProjects() {
+    try { return JSON.parse(fs.readFileSync(PROJECTS_FILE, 'utf8')).projects || {}; } catch { return {}; }
+}
 function settings() {
     const defaults = { roots: [], listen_seconds: 600, max_wakeups: 0, pause_after_messages: 30, pause_window_minutes: 20, agents: {} };
-    try { return { ...defaults, ...JSON.parse(fs.readFileSync(path.join(ROOT, 'agents.json'), 'utf8')) }; } catch { return defaults; }
+    let config;
+    try { config = { ...defaults, ...JSON.parse(fs.readFileSync(path.join(ROOT, 'agents.json'), 'utf8')) }; } catch { config = defaults; }
+    const projects = readProjects();
+    if (!Object.keys(projects).length) return config;
+    const agents = { ...(config.agents || {}) };
+    for (const [id, p] of Object.entries(projects)) {
+        for (const [name, a] of Object.entries(p.agents || {})) agents[`${name}@${id}`] = { ...a, project: id, short: name, room: p.room || id };
+    }
+    return { ...config, agents, projects };
+}
+// The project an agent belongs to (null for agents.json's own), and the project a room belongs to.
+const projectOf = (agent) => settings().agents?.[agent]?.project || null;
+function projectOfRoom(room) {
+    for (const [id, p] of Object.entries(settings().projects || {})) if ((p.room || id) === room) return id;
+    return null;
+}
+// Whether a room is one this agent works in: its project's room, or for agents.json's own agents any room outside a project.
+const inScope = (agent, room) => (projectOf(agent) || null) === projectOfRoom(room);
+// A name as one agent wrote it, as the agent it means: "codex" from codex@game's lead is codex@game.
+function resolveAgent(name, actor) {
+    const p = projectOf(actor);
+    if (p && !String(name).includes('@') && settings().agents?.[`${name}@${p}`]) return `${name}@${p}`;
+    return name;
 }
 
 // The agent's name: an explicit one, else the folder its session runs in (app-dev, ui-dev, ...).
@@ -77,4 +106,4 @@ function wakeText(messages) {
         `read_messages, and check your folder for uncommitted changes, then carry on from there.`;
 }
 
-module.exports = { APP, ROOT, DATA, HUB, PORT, ensureHub, hubJson, settings, agentFor, takesPart, wakeText };
+module.exports = { APP, ROOT, DATA, HUB, PORT, PROJECTS_FILE, ensureHub, hubJson, settings, readProjects, projectOf, projectOfRoom, inScope, resolveAgent, agentFor, takesPart, wakeText };

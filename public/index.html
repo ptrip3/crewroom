@@ -128,6 +128,19 @@
         .ev-tool { font-family: Consolas, monospace; font-size: 0.82em; color: #AAA; background: #1A1A1A; border-radius: 4px; padding: 4px 8px; }
         .ev-tool .err { color: #E57373; }
         .ev-meta { color: #777; font-size: 0.8em; }
+
+        /* New project: a form over the page, like a new chat in an AI client. */
+        #new-project { padding: 4px 10px; font-size: 0.85em; }
+        #project-dialog { position: fixed; inset: 0; background: rgba(0,0,0,0.6); display: flex; align-items: center; justify-content: center; z-index: 50; }
+        #project-form { background: #1A1A1A; border: 1px solid #333; border-radius: 6px; padding: 18px 20px; width: min(720px, 94vw); max-height: 90vh; overflow-y: auto; box-sizing: border-box; }
+        #project-form h2 { margin: 0 0 12px; font-size: 1.1em; }
+        #project-form label { display: block; font-size: 0.82em; color: #999; margin: 10px 0 4px; }
+        #project-form input[type=text], #project-form textarea, #project-form select { width: 100%; box-sizing: border-box; }
+        #project-form select { background: #1E1E1E; color: #E0E0E0; border: 1px solid #333; padding: 7px; border-radius: 4px; font: inherit; }
+        .agent-row { display: grid; grid-template-columns: 1.1fr 1fr 1fr auto auto; gap: 6px; align-items: center; margin-bottom: 6px; }
+        .agent-row .lead { font-size: 0.82em; color: #999; white-space: nowrap; }
+        .agent-row button { padding: 4px 8px; }
+        #project-error { color: #E57373; font-size: 0.9em; min-height: 1.2em; margin-top: 8px; white-space: pre-wrap; }
         .ev-error { color: #E57373; }
         .ask { border: 1px solid #6B4E1F; background: #2A2418; border-radius: 6px; padding: 8px 10px; }
         .ask .what { font-family: Consolas, monospace; font-size: 0.85em; color: #DDD; margin: 4px 0 6px; }
@@ -172,7 +185,7 @@
 </head>
 <body>
     <nav id="sidebar">
-        <div class="row" id="brand-row"><h1 class="grow">Crewroom</h1><button id="build" hidden title="Ask the release agent to build now with everything QA has passed">Build</button></div>
+        <div class="row" id="brand-row"><h1 class="grow">Crewroom</h1><button id="new-project" title="Make a project: a git repository with a folder per agent, a room, and the agents hosted">+ Project</button><button id="build" hidden title="Ask the release agent to build now with everything QA has passed">Build</button></div>
         <div id="unlock-banner" hidden>
             <div class="row"><span class="grow">Approvals are locked.</span><button id="unlock">Get code</button></div>
             <div class="row" id="unlock-entry" hidden style="margin-top: 4px;"><input id="unlock-code" class="grow" inputmode="numeric" maxlength="6" placeholder="6-digit code" autocomplete="off"><button id="unlock-go">Unlock</button></div>
@@ -241,6 +254,27 @@
             </div>
         </div>
     </main>
+
+    <div id="project-dialog" hidden>
+        <div id="project-form">
+            <h2>New project</h2>
+            <label for="project-name">Name</label>
+            <input type="text" id="project-name" placeholder="e.g. Space game" autocomplete="off">
+            <label for="project-about">What it is (optional; every agent is told)</label>
+            <textarea id="project-about" rows="2" placeholder="One or two lines"></textarea>
+            <label for="project-folder">Folder (made new: main for the lead, then one worktree per agent)</label>
+            <input type="text" id="project-folder" autocomplete="off">
+            <label>Agents (names are how you address them in the room)</label>
+            <div class="agent-row muted"><span>Name</span><span>Engine</span><span>Model (optional)</span><span>Lead</span><span></span></div>
+            <div id="project-agents"></div>
+            <button id="project-add-agent">+ Agent</button>
+            <div id="project-error"></div>
+            <div class="row" style="justify-content: flex-end; margin-top: 10px;">
+                <button id="project-cancel">Cancel</button>
+                <button id="project-create" class="go">Create project</button>
+            </div>
+        </div>
+    </div>
 
     <aside id="panel">
         <div id="panel-tabs">
@@ -362,7 +396,8 @@
                     const row = el('div');
                     row.dataset.id = msg.id;
                     row.className = `msg-container ${mine ? 'msg-human' : 'msg-agent'}${!mine && addressedToMe(msg.content) ? ' msg-for-me' : ''}`;
-                    const who = el('b', { textContent: msg.agent_id });
+                    // In a project's room its agents go by their plain names (codex@game shows as codex).
+                    const who = el('b', { textContent: msg.agent_id.endsWith(`@${room}`) ? msg.agent_id.slice(0, -room.length - 1) : msg.agent_id, title: msg.agent_id });
                     const when = el('span', { className: 'time', textContent: new Date(msg.timestamp + 'Z').toLocaleString() });
                     const del = el('button', { className: 'del', textContent: '×', title: 'Delete this message' });
                     del.onclick = async () => {
@@ -927,6 +962,58 @@
         main.addEventListener('dragover', (e) => { if (currentRoom && [...e.dataTransfer.types].includes('Files')) { e.preventDefault(); main.classList.add('dropping'); } });
         main.addEventListener('dragleave', (e) => { if (!main.contains(e.relatedTarget)) main.classList.remove('dropping'); });
         main.addEventListener('drop', (e) => { e.preventDefault(); main.classList.remove('dropping'); attach([...e.dataTransfer.files]); $('message-input').focus(); });
+
+        // New project. The folder follows the name until it is edited by hand.
+        const ENGINES = ['claude', 'codex', 'cursor', 'antigravity', 'copilot'];
+        let projectsDir = '';
+        let folderEdited = false;
+        const projectId = (name) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 31);
+        function addAgentRow(name = '', engine = 'claude', lead = false) {
+            const row = el('div', { className: 'agent-row' });
+            const nameBox = el('input', { type: 'text', value: name, placeholder: 'name' });
+            const engineBox = el('select');
+            for (const e of ENGINES) engineBox.append(el('option', { value: e, textContent: e, selected: e === engine }));
+            const modelBox = el('input', { type: 'text', placeholder: engine === 'claude' ? 'sonnet' : 'default' });
+            engineBox.onchange = () => { modelBox.placeholder = engineBox.value === 'claude' ? 'sonnet' : 'default'; };
+            const leadBox = el('input', { type: 'radio', name: 'project-lead', checked: lead });
+            const remove = el('button', { textContent: '×', title: 'Remove this agent' });
+            remove.onclick = () => row.remove();
+            row.append(nameBox, engineBox, modelBox, el('label', { className: 'lead' }, leadBox, ' lead'), remove);
+            row.read = () => ({ name: nameBox.value.trim(), engine: engineBox.value, model: modelBox.value.trim(), lead: leadBox.checked });
+            $('project-agents').append(row);
+        }
+        async function openProjectDialog() {
+            try { projectsDir = (await api('/projects')).projects_dir || ''; } catch { /* keep the last one */ }
+            $('project-name').value = ''; $('project-about').value = ''; $('project-error').textContent = '';
+            folderEdited = false;
+            $('project-folder').value = projectsDir ? `${projectsDir.replace(/[\\/]+$/, '')}\\` : '';
+            $('project-agents').replaceChildren();
+            for (const [n, e, l] of [['lead', 'claude', true], ['qa', 'claude'], ['codex', 'codex'], ['cursor', 'cursor'], ['antigravity', 'antigravity']]) addAgentRow(n, e, l);
+            $('project-dialog').hidden = false;
+            $('project-name').focus();
+        }
+        $('new-project').onclick = openProjectDialog;
+        $('project-cancel').onclick = () => { $('project-dialog').hidden = true; };
+        $('project-dialog').addEventListener('keydown', (e) => { if (e.key === 'Escape') $('project-dialog').hidden = true; });
+        $('project-add-agent').onclick = () => addAgentRow();
+        $('project-folder').oninput = () => { folderEdited = true; };
+        $('project-name').oninput = () => {
+            if (folderEdited || !projectsDir) return;
+            $('project-folder').value = `${projectsDir.replace(/[\\/]+$/, '')}\\${projectId($('project-name').value)}`;
+        };
+        $('project-create').onclick = async () => {
+            const button = $('project-create');
+            const agents = [...$('project-agents').children].map((row) => row.read()).filter((a) => a.name);
+            button.disabled = true; button.textContent = 'Creating…'; $('project-error').textContent = '';
+            try {
+                const made = await api('/projects', 'POST', { name: $('project-name').value.trim(), description: $('project-about').value.trim(), folder: $('project-folder').value.trim(), agents });
+                $('project-dialog').hidden = true;
+                await showRooms();
+                openRoom(made.room, roomNames[made.room] || made.room);
+                showSessions();
+            } catch (err) { $('project-error').textContent = err.message; }
+            finally { button.disabled = false; button.textContent = 'Create project'; }
+        };
 
         // A link like http://localhost:3000/#my-project opens that room directly; otherwise the default room.
         (async () => {

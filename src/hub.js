@@ -8,7 +8,7 @@ const express = require('express');
 const sqlite3 = require('sqlite3').verbose();
 const { v4: uuidv4 } = require('uuid');
 const crypto = require('crypto');
-const { settings, APP, DATA } = require('./hub-client');
+const { settings, APP, DATA, PROJECTS_FILE, readProjects, projectOf, projectOfRoom, inScope, resolveAgent } = require('./hub-client');
 
 const PORT = Number(process.env.CREWROOM_PORT) || 3000;
 const db = new sqlite3.Database(path.join(DATA, 'crewroom.db'));
@@ -250,7 +250,7 @@ const WORK_LIMIT = 2 * 60 * 60 * 1000;
 const isWorking = (agent) => working.has(agent) && Date.now() - working.get(agent) < WORK_LIMIT;
 // What the page needs to know about this install.
 app.get('/config', (req, res) => res.json({
-    owner: owner(), default_room: defaultRoom(), push: Boolean(release()),
+    owner: owner(), default_room: defaultRoom(), push: Boolean(release()), projects_dir: projectsDir(),
     // The agent that builds releases, for the page's Build button (only when a build command is configured).
     builder: release()?.build_command ? Object.keys(settings().agents || {}).find((name) => settings().agents[name].can_push) || null : null,
 }));
@@ -387,6 +387,10 @@ const release = () => settings().release || null;
 const owner = () => settings().owner || 'owner';
 const defaultRoom = () => settings().default_room || 'general';
 const people = () => [owner(), 'Human'];
+// Where an agent's posts go when it names no room: its project's room, else the default room.
+const roomFor = (agent) => settings().agents?.[agent]?.room || defaultRoom();
+// How an agent is named in its own room's messages: codex@game is plain codex in the game room.
+const said = (agent) => settings().agents?.[agent]?.short || agent;
 let pushing = false;
 // The open push question, from the approvals table (so it survives a hub restart), in the shape the page knows.
 async function pendingPush() {
@@ -536,7 +540,8 @@ const taskRow = (t) => ({ ...t, files: JSON.parse(t.files) });
 // absolute path matches when it ends with one ("C:/x/codex/site-local/a.ps1" matches "site-local/a.ps1").
 async function lockHolder(file, agent) {
     const want = normFile(file);
-    const rows = (await all(`SELECT * FROM tasks WHERE status = 'open' AND agent <> ?`, [agent || ''])).map(taskRow);
+    // Only within one project: two projects may well both have an index.html.
+    const rows = (await all(`SELECT * FROM tasks WHERE status = 'open' AND agent <> ?`, [agent || ''])).map(taskRow).filter((t) => projectOf(t.agent) === projectOf(agent || ''));
     for (const t of rows) for (const f of t.files) { const n = normFile(f); if (n && (want === n || want.endsWith('/' + n))) return { task: t.id, agent: t.agent, file: f }; }
     return null;
 }
@@ -578,21 +583,22 @@ app.get('/tasks', async (req, res) => {
 });
 
 app.post('/tasks', async (req, res) => {
-    const { agent, summary, files, assigned_by, room } = req.body || {};
+    const { summary, files, assigned_by, room } = req.body || {};
+    const agent = req.body?.agent ? resolveAgent(req.body.agent, assigned_by) : null;
     if (!agent || !summary || !Array.isArray(files)) return res.status(400).json({ error: 'agent, summary and files (a list; may be empty) are required' });
     try {
         const wanted = new Set(files.map(normFile).filter(Boolean));
-        const others = await all(`SELECT * FROM tasks WHERE status = 'open' AND agent <> ?`, [agent]);
+        const others = (await all(`SELECT * FROM tasks WHERE status = 'open' AND agent <> ?`, [agent])).filter((t) => projectOf(t.agent) === projectOf(agent));
         const clashes = others.map(taskRow).map((t) => ({ t, shared: t.files.filter((f) => wanted.has(normFile(f))) })).filter((c) => c.shared.length);
         if (clashes.length) {
             return res.status(409).json({ error: 'files already in an open task: ' + clashes.map((c) => `#${c.t.id} (${c.t.agent}): ${c.shared.join(', ')}`).join('; ') +
                 '. Give this task to that agent, wait for it to finish, or split the work so the files do not overlap.' });
         }
         const inserted = await run('INSERT INTO tasks (agent, summary, files, room_id, assigned_by) VALUES (?, ?, ?, ?, ?)',
-            [agent, summary, JSON.stringify([...wanted]), room || defaultRoom(), assigned_by || null]);
+            [agent, summary, JSON.stringify([...wanted]), room || roomFor(agent), assigned_by || null]);
         const fileList = wanted.size ? `\nFiles: ${[...wanted].join(', ')}` : '';
-        const posted = await postAs(assigned_by || 'hub', room || defaultRoom(),
-            `${agent}: task #${inserted.lastID}: ${summary}${fileList}\nWhen it is finished (or blocked), call done_task with #${inserted.lastID} and a one-line note.`);
+        const posted = await postAs(assigned_by || 'hub', room || roomFor(agent),
+            `${said(agent)}: task #${inserted.lastID}: ${summary}${fileList}\nWhen it is finished (or blocked), call done_task with #${inserted.lastID} and a one-line note.`);
         res.json({ id: inserted.lastID, message_id: posted.id });
     } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -607,7 +613,7 @@ app.post('/tasks/:id/done', async (req, res) => {
         const status = blocked ? 'blocked' : 'done';
         await run(`UPDATE tasks SET status = ?, note = ?, finished = CURRENT_TIMESTAMP WHERE id = ?`, [status, note || null, task.id]);
         const to = task.assigned_by && task.assigned_by !== task.agent ? task.assigned_by : owner();
-        await postAs(task.agent, task.room_id || defaultRoom(), `${to}: task #${task.id} ${status}${note ? `: ${note}` : '.'}`);
+        await postAs(task.agent, task.room_id || defaultRoom(), `${said(to)}: task #${task.id} ${status}${note ? `: ${note}` : '.'}`);
         res.json({ id: task.id, status });
     } catch (err) { res.status(500).json({ error: err.message }); }
 });
@@ -615,7 +621,8 @@ app.post('/tasks/:id/done', async (req, res) => {
 // Moving an open task to another agent, keeping its number and files. Refused if another agent (not the old
 // or new owner) has one of its files open. Both agents are told in one message.
 app.post('/tasks/:id/reassign', async (req, res) => {
-    const { agent, by, note } = req.body || {};
+    const { by, note } = req.body || {};
+    const agent = req.body?.agent ? resolveAgent(req.body.agent, by) : null;
     if (!agent) return res.status(400).json({ error: 'agent is required' });
     try {
         const task = await get('SELECT * FROM tasks WHERE id = ?', [req.params.id]);
@@ -624,7 +631,8 @@ app.post('/tasks/:id/reassign', async (req, res) => {
         if (task.agent === agent) return res.status(409).json({ error: `task #${task.id} already belongs to ${agent}` });
         const files = JSON.parse(task.files);
         const wanted = new Set(files.map(normFile));
-        const others = await all(`SELECT * FROM tasks WHERE status = 'open' AND id <> ? AND agent <> ?`, [task.id, agent]);
+        if (projectOf(agent) !== projectOf(task.agent)) return res.status(409).json({ error: `${agent} is not on the same project as task #${task.id}` });
+        const others = (await all(`SELECT * FROM tasks WHERE status = 'open' AND id <> ? AND agent <> ?`, [task.id, agent])).filter((t) => projectOf(t.agent) === projectOf(agent));
         const clashes = others.map(taskRow).map((t) => ({ t, shared: t.files.filter((f) => wanted.has(normFile(f))) })).filter((c) => c.shared.length);
         if (clashes.length) {
             return res.status(409).json({ error: 'files also in another open task: ' + clashes.map((c) => `#${c.t.id} (${c.t.agent}): ${c.shared.join(', ')}`).join('; ') +
@@ -633,10 +641,97 @@ app.post('/tasks/:id/reassign', async (req, res) => {
         await run('UPDATE tasks SET agent = ? WHERE id = ?', [agent, task.id]);
         const fileList = files.length ? `\nFiles: ${files.join(', ')}` : '';
         const posted = await postAs(by || 'hub', task.room_id || defaultRoom(),
-            `${agent}, ${task.agent}: task #${task.id} moves from ${task.agent} to ${agent}${note ? ` (${note})` : ''}. ${task.agent}: stop work on it and leave those files. ` +
-            `${agent}: it's yours now: ${task.summary}${fileList}\nWhen it is finished (or blocked), call done_task with #${task.id} and a one-line note.`);
+            `${said(agent)}, ${said(task.agent)}: task #${task.id} moves from ${said(task.agent)} to ${said(agent)}${note ? ` (${note})` : ''}. ${said(task.agent)}: stop work on it and leave those files. ` +
+            `${said(agent)}: it's yours now: ${task.summary}${fileList}\nWhen it is finished (or blocked), call done_task with #${task.id} and a one-line note.`);
         res.json({ id: task.id, from: task.agent, to: agent, message_id: posted.id });
     } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// Projects made on the page. New project makes a git repository with one worktree per agent (the lead works in
+// main, everyone else on a branch of their own name), a room, and the agents' entries in projects.json; the host
+// then starts the hosted ones. Only the owner, and only into a folder that does not exist yet.
+const ENGINE_NAMES = ['claude', 'codex', 'cursor', 'antigravity', 'copilot'];
+const projectsDir = () => path.resolve(settings().projects_dir || path.dirname(APP));
+const NAME_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
+const LEAD_ROLE = 'Lead. Turns the owner\'s requests into tasks and spreads them across the team (assign_task, listing the files each touches), answers questions, and merges finished branches into main (git merge <branch> in your folder) once they work. Agents never push.';
+const DEV_ROLE = 'Developer. Works on the tasks the lead assigns, in your own folder on your own branch; commit there when a task is finished and say so with done_task. Agents never push.';
+const QA_ROLE = 'Reviewer. Checks each finished branch before the lead merges it: it runs, it does what the task asked, nothing else broke. Report findings to the lead and the developer.';
+const gitRun = (cwd, args) => new Promise((resolve, reject) => {
+    require('child_process').execFile('git', args, { cwd, encoding: 'utf8', windowsHide: true, timeout: 60000 },
+        (err, stdout, stderr) => (err ? reject(new Error(`git ${args[0]}: ${(stderr || err.message).trim()}`)) : resolve(stdout)));
+});
+app.get('/projects', (req, res) => {
+    const projects = readProjects();
+    res.json({ projects_dir: projectsDir(), engines: ENGINE_NAMES, projects: Object.entries(projects).map(([id, p]) => ({ id, ...p })) });
+});
+let creatingProject = false;
+app.post('/projects', requireOwner, async (req, res) => {
+    const body = req.body || {};
+    const name = String(body.name || '').trim();
+    const id = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 31);
+    if (!name || !NAME_RE.test(id)) return res.status(400).json({ error: 'a project name with at least one letter or digit is required' });
+    const fs = require('fs');
+    const dir = path.resolve(String(body.folder || '').trim() || path.join(projectsDir(), id));
+    const list = Array.isArray(body.agents) ? body.agents : [];
+    const agents = [];
+    for (const a of list) {
+        const short = String(a.name || '').trim().toLowerCase();
+        if (!NAME_RE.test(short)) return res.status(400).json({ error: `agent names are lower-case letters, digits and dashes: "${a.name}"` });
+        if (short === 'main') return res.status(400).json({ error: '"main" is the lead\'s folder; pick another agent name' });
+        if (agents.some((x) => x.short === short)) return res.status(400).json({ error: `two agents are called ${short}` });
+        if (!ENGINE_NAMES.includes(a.engine)) return res.status(400).json({ error: `unknown engine "${a.engine}" for ${short}` });
+        agents.push({ short, engine: a.engine, model: String(a.model || '').trim() || null, role: String(a.role || '').trim(), lead: Boolean(a.lead) });
+    }
+    if (!agents.length) return res.status(400).json({ error: 'add at least one agent' });
+    if (agents.filter((a) => a.lead).length > 1) return res.status(400).json({ error: 'only one agent can be the lead' });
+    if (!agents.some((a) => a.lead)) agents[0].lead = true;
+    const projects = readProjects();
+    if (projects[id]) return res.status(409).json({ error: `there is already a project "${id}"` });
+    if (fs.existsSync(dir)) return res.status(409).json({ error: `${dir} already exists; pick a new folder` });
+    if (creatingProject) return res.status(409).json({ error: 'another project is being created; try again in a moment' });
+    creatingProject = true;
+    let made = false;
+    try {
+        if (await get('SELECT 1 FROM rooms WHERE room_id = ? UNION SELECT 1 FROM messages WHERE room_id = ?', [id, id])) throw Object.assign(new Error(`a room "${id}" already exists`), { status: 409 });
+        const mainDir = path.join(dir, 'main');
+        fs.mkdirSync(mainDir, { recursive: true });
+        made = true;
+        await gitRun(mainDir, ['init', '-b', 'main']);
+        const about = String(body.description || '').trim();
+        fs.writeFileSync(path.join(mainDir, 'README.md'), `# ${name}\n${about ? `\n${about}\n` : ''}`);
+        await gitRun(mainDir, ['add', 'README.md']);
+        await gitRun(mainDir, ['commit', '-m', `Start ${name}`]);
+        const entry = { name, dir: dir.replace(/\\/g, '/'), room: id, description: about || null, created: new Date().toISOString(), agents: {} };
+        for (const a of agents) {
+            let folder = mainDir;
+            if (!a.lead) {
+                folder = path.join(dir, a.short);
+                await gitRun(mainDir, ['worktree', 'add', '-b', a.short, folder]);
+            }
+            const role = a.role || (a.lead ? LEAD_ROLE : /^(qa|qe|review)/.test(a.short) ? QA_ROLE : DEV_ROLE);
+            entry.agents[a.short] = {
+                role, branch: a.lead ? 'main' : a.short, folder: folder.replace(/\\/g, '/'),
+                ...(a.lead ? { can_assign: true } : { developer: !/^(qa|qe|review)/.test(a.short) }),
+                host: { engine: a.engine, ...(a.model ? { model: a.model } : {}), ...(a.engine === 'claude' ? { permission_mode: 'bypassPermissions' } : {}) },
+            };
+        }
+        const all = readProjects();
+        all[id] = entry;
+        fs.writeFileSync(PROJECTS_FILE, JSON.stringify({ projects: all }, null, 4) + '\n');
+        await run('INSERT INTO rooms (room_id, name) VALUES (?, ?)', [id, name]);
+        made = false;
+        const lead = agents.find((a) => a.lead).short;
+        await postAs('hub', id, `Project ${name} is set up in ${entry.dir}: ${agents.map((a) => `${a.short} (${a.engine}, ${a.lead ? 'main' : `branch ${a.short}`})`).join(', ')}. ` +
+            `${owner()}: start with "${lead}: <what you want built>" here. Each agent is addressed by its name in this room.`);
+        hubLog(`project ${id} created in ${entry.dir} with ${agents.map((a) => a.short).join(', ')}`);
+        if (hostChild) toHost({ type: 'reload' }); else startHost();
+        res.json({ id, room: id, dir: entry.dir, agents: Object.keys(entry.agents) });
+    } catch (err) {
+        hubLog(`project ${id} not created: ${err.message}`);
+        // Only what this request made: the folder did not exist before it.
+        if (made) try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* left for the owner */ }
+        res.status(err.status || 500).json({ error: err.message });
+    } finally { creatingProject = false; }
 });
 
 // Deleting, from the page: one message, or a whole room with its log.
@@ -662,7 +757,8 @@ function takeUnread(agent) {
         const place = await get('SELECT last_id FROM inbox WHERE agent_id = ?', [agent]);
         const messages = await all('SELECT * FROM messages WHERE id > ? AND agent_id <> ? ORDER BY id ASC', [place.last_id, agent]);
         if (messages.length > 0) await run('UPDATE inbox SET last_id = ? WHERE agent_id = ?', [messages[messages.length - 1].id, agent]);
-        return messages;
+        // Other projects' rooms don't ride along: they are not this agent's business.
+        return messages.filter((m) => inScope(agent, m.room_id));
     });
     inboxLocks.set(agent, next);
     return next;
@@ -674,8 +770,10 @@ function takeUnread(agent) {
 // next wake-up or prompt, so nothing is lost.
 
 const words = (list) => new RegExp(`(^|[^a-z0-9-])@?(${list.map((w) => w.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})(?![a-z0-9-])`, 'i');
-const aliases = (agent) => [agent, ...(((settings().agents || {})[agent] || {}).aliases || [])];
+const aliases = (agent) => { const a = (settings().agents || {})[agent] || {}; return [agent, ...(a.short ? [a.short] : []), ...(a.aliases || [])]; };
 async function isFor(agent, message) {
+    // A project's agents hear only its room; agents.json's own agents never hear a project's room.
+    if (!inScope(agent, message.room_id)) return false;
     const text = message.content;
     if (/(^|[^a-z0-9])(@all|@everyone|everyone|all agents)(?![a-z0-9])/i.test(text)) return true;
     // A name counts only when the message is addressed to it: in the opening "name:" / "name, other:" /
@@ -686,7 +784,7 @@ async function isFor(agent, message) {
     if (mentions(aliases(agent))) return true;
     if (!people().includes(message.agent_id)) return false;
     // From the owner with no agent addressed: an instruction for everyone.
-    const known = (await all('SELECT agent_id FROM inbox', [])).flatMap((row) => aliases(row.agent_id));
+    const known = (await all('SELECT agent_id FROM inbox', [])).filter((row) => inScope(row.agent_id, message.room_id)).flatMap((row) => aliases(row.agent_id));
     return known.length === 0 || !mentions(known);
 }
 

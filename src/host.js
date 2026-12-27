@@ -237,9 +237,22 @@ class HostedSession {
             await this.idle();
             try {
                 const { messages } = await hub(`/inbox/${encodeURIComponent(this.agent)}?wait=300`);
-                if (messages.length && !this.stopped) this.turn(wakeText(messages), 'crewroom');
+                if (messages.length && !this.stopped) this.turn(this.intro() + wakeText(messages), 'crewroom');
             } catch (err) { log(`${this.agent}: inbox: ${err.message}`); await sleep(5000); }
         }
+    }
+
+    // A project made on the page has no brief files, and not every engine shows an MCP server's instructions: the
+    // first wake-up of each host run says who the agent is and who else is on the team.
+    intro() {
+        if (this.introduced) return '';
+        this.introduced = true;
+        const me = settings().agents?.[this.agent];
+        const p = me?.project ? settings().projects?.[me.project] : null;
+        if (!p) return '';
+        const team = Object.entries(p.agents || {}).map(([n, a]) => `- ${n}${n === me.short ? ' (you)' : ''}: ${a.role}`).join('\n');
+        return `You are ${me.short} on the project "${p.name}"${p.description ? ` (${p.description})` : ''}, in crewroom room "${me.room}". ` +
+            `Your folder is ${me.folder}, a git worktree on branch ${me.branch}. The team, addressed by name in that room, one agent per message:\n${team}\n\n`;
     }
 
     // Puts a question on the page and waits for Allow / Deny (a deny after 30 minutes with no answer).
@@ -866,10 +879,12 @@ const SIDE_TOOLS = /^(Read|Grep|Glob|LS|NotebookRead|WebSearch|WebFetch|TodoWrit
 const ENGINES = { claude: ClaudeSession, codex: CodexSession, antigravity: AcpSession, cursor: AcpSession, copilot: AcpSession };
 const sessions = new Map();
 
-async function main() {
+// Starts every hosted agent that has no session yet: all of them at start, and a new project's after "reload".
+async function startMissing() {
+    const running = new Set([...sessions.values()].map((s) => s.agent));
     for (const [agent, def] of Object.entries(settings().agents || {})) {
         const config = def?.host;
-        if (!config?.engine) continue;
+        if (!config?.engine || running.has(agent)) continue;
         const Engine = ENGINES[config.engine];
         if (!Engine) { log(`${agent}: engine "${config.engine}" is not supported yet`); continue; }
         await guardPushes(agent, agentFolder(agent)).catch((err) => log(`${agent}: push guard: ${err.message}`));
@@ -877,11 +892,18 @@ async function main() {
         sessions.set(session.id, session);
         session.start().catch((err) => session.failed(err));
     }
+}
+
+async function main() {
+    await startMissing();
     // The owner's input, Stop and permission answers, from the page via the hub.
     for (;;) {
         try {
             const { commands } = await hub('/host/commands?wait=30');
-            for (const c of commands) sessions.get(c.session)?.command(c);
+            for (const c of commands) {
+                if (c.type === 'reload') await startMissing();
+                else sessions.get(c.session)?.command(c);
+            }
         } catch (err) { log(`commands: ${err.message}`); await sleep(3000); }
     }
 }

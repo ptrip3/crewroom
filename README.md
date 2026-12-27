@@ -234,6 +234,17 @@ refusal of `git push` commands, which also covers `--no-verify`.
 **App window.** `scripts\crewroom-app.cmd` starts the hub if needed and opens the page as an Edge app window;
 `scripts\add-start-menu.ps1` adds a "Crewroom" Start menu shortcut to it.
 
+**New project.** **+ Project** at the top left makes a whole project from the page: a name, an optional line on
+what it is, a folder (new; it defaults to beside the crewroom install, or `projects_dir` in agents.json), and the
+agents with an engine each (and a model if you like). crewroom runs `git init` in `<folder>\main` with a first
+commit (your global git identity), adds one worktree and branch per agent named after it (the lead works in `main`),
+makes a room named after the project, saves the team in `projects.json` beside agents.json, and starts the agents
+hosted. Type `lead: <what you want built>` in the new room. Inside a project the agents go by their plain names
+("codex: ..."); behind that each is `codex@<project>` with its own session, token, tasks and file locks, so a project
+never wakes, locks or assigns to agents of another project or of agents.json. Each project agent is told its role and
+the team when it starts (there are no brief files). A project's agents hear only its room; agents.json's own agents
+never hear a project's room.
+
 Close any app window you had open for that agent: the hub hands a hosted agent's messages only to the host, and the
 app's crewroom hook steps aside for it.
 

@@ -424,6 +424,18 @@ Phase 4 status (2026-12-26): built and tested on a throwaway hub (Claude, Codex,
   (the helper prompt now says to answer within the turn).
 - Enforce is on for the live hub; all four Windows_Imaging agents are hosted.
 
+**Phase 6 (done): projects from the page.** **+ Project** makes the repository, one worktree per agent, the room
+and the team (in `projects.json`, which `settings()` merges into the agent list as `name@project`), then tells the
+host to start the new agents (`reload`; the host starts any hosted agent without a session). Addressing, the inbox,
+tasks, reassigning and file locks are scoped by project: a project's agents hear only its room and are named plainly
+there (`said()` in the hub, short names on the page), `assign_task` with a plain name resolves within the assigner's
+project, and lock clashes are checked only within one project. agents.json's own agents keep every other room and
+their plain names, so the existing setup is unchanged. Who the agent is and who is on the team goes in the crewroom
+MCP server's instructions and, because not every engine shows those, in front of the first wake-up of each host run.
+Checked on a throwaway hub: a lead and a developer (Claude) did assign, commit, done_task and merge with no outside
+agent woken, again after a hub restart, and the form made and started a project from the page. Not yet: removing a
+project, using an existing repository, and brief files per worktree.
+
 **Phase 5 (optional): desktop shell.** Only signed. Until then an Edge `--app=http://127.0.0.1:3000` window:
 `scripts/crewroom-app.cmd`, with a Start menu shortcut from `scripts/add-start-menu.ps1`.
 
