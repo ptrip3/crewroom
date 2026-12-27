@@ -613,7 +613,7 @@
                 const asks = sessionAsks.filter((a) => a.session === s.id).length;
                 const dot = { idle: 'on', working: 'busy', waiting: 'stuck', starting: 'busy' }[s.state] || '';
                 const row = el('div', { className: 'item session-item' + (s.id === currentSession ? ' active' : ''), title: `${s.engine} · ${s.model || ''} · ${s.folder || ''}` },
-                    el('span', { className: 'dot ' + dot }), el('span', { textContent: s.parent ? '└ side chat' : s.agent }), el('span', { className: 'sub', textContent: `${s.parent ? '' : s.engine + ' · '}${s.state || ''}` }));
+                    el('span', { className: 'dot ' + dot }), el('span', { textContent: s.parent ? (/~help/.test(s.id) ? '└ helper' : '└ side chat') : s.agent }), el('span', { className: 'sub', textContent: `${s.parent ? '' : s.engine + ' · '}${s.state || ''}` }));
                 if (s.parent) row.style.paddingLeft = '22px';
                 if (asks) row.append(el('span', { className: 'badge', textContent: `${asks} ask${asks === 1 ? '' : 's'}` }));
                 row.onclick = () => openSession(s.id);
@@ -623,7 +623,7 @@
             if (openWhenReady && sessionRows.some((r) => r.id === openWhenReady)) { const id = openWhenReady; openWhenReady = null; openSession(id); return; }
             const s = currentSession && sessionRows.find((r) => r.id === currentSession);
             if (s) {
-                $('session-name').textContent = `${s.parent ? 'side chat · ' : ''}${s.agent} · ${s.engine}${s.model ? ' · ' + s.model : ''}`;
+                $('session-name').textContent = `${s.parent ? (/~help/.test(s.id) ? 'helper · ' : 'side chat · ') : ''}${s.agent} · ${s.engine}${s.model ? ' · ' + s.model : ''}`;
                 $('session-state').textContent = s.state || '';
                 $('session-side').hidden = Boolean(s.parent);
                 $('session-tomain').hidden = $('session-close').hidden = !s.parent;
@@ -755,6 +755,11 @@
             box.replaceChildren();
             const pct = (w) => (w && w.utilization != null ? Math.round(w.utilization * 100) : null);
             for (const [engine, l] of byEngine) {
+                if (l.premium_requests != null) {
+                    box.append(el('div', { className: 'limit-row', title: 'Premium requests the latest hosted session on this engine has used (the engine reports no quota)' },
+                        el('span', { className: 'grow', textContent: engine }), el('span', { textContent: `${l.premium_requests} premium req (session)` })));
+                    continue;
+                }
                 const five = pct(l.five_hour), week = pct(l.seven_day);
                 const high = Math.max(five ?? 0, week ?? 0) >= 90;
                 box.append(el('div', { className: 'limit-row' + (high ? ' high' : ''), title: 'Latest reading from a hosted session on this engine' },

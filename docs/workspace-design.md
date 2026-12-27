@@ -245,9 +245,10 @@ Everything goes through the hub's HTTP API; the host has no private state that t
   permission ask that the owner chose to answer from the UI) all become rows in `approvals` with a card in the room.
   The decision is a button click by the owner, recorded with `decided_by = owner` and the time. Same checks as today
   for push: main HEAD unchanged, < 2 h old.
-- **Nested sessions.** A session can start a child (`start_session` MCP tool, new, hosted only): the hub records
-  `parent_id`, the child gets its own agent name (`codex.review-1`), its own token, and its own task. Children
-  inherit the parent's worktree only when read-only; a child that writes gets a new worktree, so locks stay simple.
+- **Nested sessions.** A hosted session can start a child. As built (Phase 4b) this is `start_helper`: a read-only
+  fork of the agent's own session answering one question, whose answer comes back as the agent's next input before
+  it closes; at most 2 per agent, token required, no approval step because it cannot write. Writing children (own
+  name, token, task and worktree) are not built: nothing has needed them yet.
 - **Session-to-session messages.** These are crewroom messages, nothing new: `codex.review-1: check the diff`.
   Same addressing, same pause, visible in the room.
 
@@ -316,8 +317,9 @@ A rendered mock was shared for review separately; the layout is:
   1. Approval routes accept only the owner cookie; agent and host tokens get 403.
   2. Hosted sessions: the host denies, at permission time, shell commands that call `git push`, or that touch the
      hub's approval routes or crewroom's `data/` folder. This is a denylist, so it's a speed bump, not a wall.
-  3. Agent worktrees get `remote.origin.pushurl` set to an invalid URL, so a plain `git push` from an agent folder
-     fails; only `release.repo_dir` (where the hub runs the push command) has a working push URL.
+  3. Hosted agent worktrees get a per-worktree `core.hooksPath` (`extensions.worktreeConfig`) to a `pre-push` that
+     refuses every push. (A `pushurl` was the first idea, but the Windows_Imaging repo has no remotes and a
+     `pushurl` can't stop `git push <url>`.) The owner's own worktree keeps pushing.
   4. Honest limit, as the README already says: an agent with an unrestricted shell as the same Windows user can
      still do anything that user can (read the browser's cookie store, edit `.git/config`). The real wall is engine
      permission modes that don't allow arbitrary shell, and the vendor's own sandbox where it has one.
@@ -377,8 +379,7 @@ Phase 2 status (2026-12-26, done): built and tested on a throwaway hub, live on 
   `x-crewroom-agent` makes the request that agent. Grace (default): a mismatched claim is rewritten and logged, a
   tokenless claim to be a hosted agent is logged. `"agent_tokens": "enforce"` refuses both. Outside apps without
   tokens work in both modes until Phase 4 gives them one.
-- Phase 2 is done (2026-12-26). Not covered: the third push guard (invalid `pushurl` in agent worktrees) changes
-  the user's repos, so it waits for the user's go-ahead.
+- Phase 2 is done (2026-12-26). The third push guard followed on 2026-12-27 as a per-worktree pre-push hook (see 4).
 
 **Phase 2: Codex app-server, approvals, plan meters.** Codex adapter; `approvals` table replacing `pendingPush` and
 `tries` with wrappers; host-side lock enforcement for Claude and Codex; Claude + Codex limit meters; agent tokens in
@@ -415,9 +416,16 @@ Phase 4 status (2026-12-26): built and tested on a throwaway hub (Claude, Codex,
   goes in the first message, and a PreToolUse hook allows only read tools whatever the model does.
 - Outside-app tokens: issued on the page, shown once. Under enforce, an agent holding one must send it; agents
   never given one are untouched. Enforce is not yet switched on for the live hub.
-- Not done: `start_session` (an agent starting a sub-session) and per-account Copilot premium-request limits.
+- Phase 4b (2026-12-27): `start_helper` (read-only helper forks, tested on Claude, Codex, Cursor and Antigravity),
+  the per-worktree push guard, and Copilot's per-session premium-request count, read from its own session log
+  (`session.usage_checkpoint`; the quota itself needs the GitHub sign-in, so it isn't shown). Traps: a loaded ACP
+  session keeps the tool list it was created with; agy lists folders with `ls`, and once refused in a read-only
+  chat it ended the turn silently (the host now nudges once) or handed the work to its own background subagent
+  (the helper prompt now says to answer within the turn).
+- Enforce is on for the live hub; all four Windows_Imaging agents are hosted.
 
-**Phase 5 (optional): desktop shell.** Only signed. Until then an Edge `--app=http://127.0.0.1:3000` window.
+**Phase 5 (optional): desktop shell.** Only signed. Until then an Edge `--app=http://127.0.0.1:3000` window:
+`scripts/crewroom-app.cmd`, with a Start menu shortcut from `scripts/add-start-menu.ps1`.
 
 ## 6. Risks
 

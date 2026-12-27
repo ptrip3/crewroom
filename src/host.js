@@ -95,10 +95,28 @@ async function snapshot(dir) {
     } finally { try { fsSync.unlinkSync(temp); } catch { /* never made */ } }
 }
 const agentFolder = (agent) => settings().agents?.[agent]?.folder || path.join(settings().project?.dir || '', agent);
+// The third push guard, after the engine-level refusal and ask_to_push: a pre-push hook that refuses every push,
+// set as core.hooksPath in the hosted agent's worktree config only (extensions.worktreeConfig), so the owner's
+// own worktree of the same repository keeps pushing and its hooks are untouched. It catches pushes the command
+// check cannot see (scripts, aliases, explicit URLs); --no-verify still passes it, which the command check refuses.
+const PUSH_GUARD = path.join(DATA, 'push-guard');
+async function guardPushes(agent, dir) {
+    if ((await git(dir, ['rev-parse', '--is-inside-work-tree']))?.trim() !== 'true') return;
+    fsSync.mkdirSync(PUSH_GUARD, { recursive: true });
+    fsSync.writeFileSync(path.join(PUSH_GUARD, 'pre-push'),
+        '#!/bin/sh\necho "crewroom: refused git push in a hosted agent folder; agents ask with ask_to_push" >&2\nexit 1\n');
+    const hooks = PUSH_GUARD.replace(/\\/g, '/');
+    if ((await git(dir, ['config', '--worktree', '--get', 'core.hooksPath']))?.trim() === hooks) return;
+    const own = (await git(dir, ['config', '--get', 'core.hooksPath']))?.trim();
+    if (own && own !== hooks) { log(`${agent}: push guard skipped, the folder already uses core.hooksPath ${own}`); return; }
+    if ((await git(dir, ['config', 'extensions.worktreeConfig', 'true'])) == null
+        || (await git(dir, ['config', '--worktree', 'core.hooksPath', hooks])) == null) { log(`${agent}: push guard could not be set`); return; }
+    log(`${agent}: push guard set (pre-push refuses in ${dir})`);
+}
 
 // Tools that only read, or only ask the owner, run without a question; everything else that the engine's own
 // permission mode would ask about comes to the page as Allow / Deny.
-const QUIET_TOOLS = /^(Read|Glob|Grep|LS|TodoWrite|mcp__crewroom__(send_message|read_messages|list_rooms|search_notes|read_note|list_skills|get_skill|list_tasks|done_task|ask_to_push|ask_to_try))$/;
+const QUIET_TOOLS = /^(Read|Glob|Grep|LS|TodoWrite|mcp__crewroom__(send_message|read_messages|list_rooms|search_notes|read_note|list_skills|get_skill|list_tasks|done_task|ask_to_push|ask_to_try|start_helper))$/;
 const ASK_TIMEOUT = 30 * 60 * 1000;
 // Pushing is the owner's decision on the page (ask_to_push), never an agent's shell command. A denylist, so a
 // speed bump rather than a wall: the real guard is that only the hub runs the push command.
@@ -117,7 +135,12 @@ class HostedSession {
         const send = eventSender(this.id);
         // The last few things said, so a side chat on an engine with no fork can start from a short summary.
         this.recent = [];
-        this.send = (e) => { if (e.kind === 'user' || e.kind === 'text') this.recent = [...this.recent, `${e.kind === 'user' ? 'User' : 'You'}: ${clip(e.text, 1500)}`].slice(-10); send(e); };
+        this.send = (e) => {
+            if (e.kind === 'user' || e.kind === 'text') this.recent = [...this.recent, `${e.kind === 'user' ? 'User' : 'You'}: ${clip(e.text, 1500)}`].slice(-10);
+            if (e.kind === 'text') this.turnTexts.push(e.text);
+            send(e);
+        };
+        this.turnTexts = [];
         this.asks = new Map();
         this.pendingTurns = 0;
         this.idleWaiters = [];
@@ -126,6 +149,10 @@ class HostedSession {
 
     // A side chat: a read-only fork of a hosted session. No agent token, no room wake-ups, no locks, no pushes.
     get side() { return Boolean(this.config.side); }
+    // A helper: a side chat the agent itself started with one question. It answers once, the answer goes back to
+    // the main session as its next input, and the helper closes.
+    get helper() { return this.config.side?.helper || null; }
+    sidePrompt() { return this.helper ? HELPER_PROMPT : SIDE_PROMPT; }
 
     async knownRef() { return (await hub('/host/sessions')).sessions.find((s) => s.id === this.id)?.engine_ref || null; }
 
@@ -173,6 +200,7 @@ class HostedSession {
     // snapshots the worktree first, so the Changes panel can show exactly what this stretch changed.
     turn(text, from) {
         this.send({ kind: 'user', from, text: clip(text, 4000) });
+        if (!this.pendingTurns) this.turnTexts = [];
         if (!this.pendingTurns && !this.side) this.ready = snapshot(agentFolder(this.agent)).then((tree) => { this.fromTree = tree; });
         this.pendingTurns++;
         this.setState('working');
@@ -184,6 +212,13 @@ class HostedSession {
         if (this.pendingTurns) return;
         this.setState('idle');
         this.idleWaiters.splice(0).forEach((resolve) => resolve());
+        if (this.helper && !this.answered) {
+            this.answered = true;
+            const answer = this.turnTexts.join('\n\n').trim();
+            this.toParent(answer ? `Answer from your helper ${this.id} to your question "${clip(this.helper, 300)}":\n\n${clip(answer, 8000)}` : `Your helper ${this.id} finished without an answer to "${clip(this.helper, 300)}".`);
+            this.closeSide();
+            return;
+        }
         const from = this.fromTree;
         this.fromTree = null;
         if (from) snapshot(agentFolder(this.agent)).then(async (to) => {
@@ -226,24 +261,31 @@ class HostedSession {
         if (c.type === 'input') this.turn(c.text, 'owner');
         else if (c.type === 'interrupt') Promise.resolve(this.interrupt()).catch((err) => log(`${this.agent}: interrupt: ${err.message}`));
         else if (c.type === 'side') this.openSide(c.id);
+        else if (c.type === 'helper' && !this.side) this.openSide(c.id, String(c.question || ''));
         else if (c.type === 'close' && this.side) this.closeSide();
         else if (c.type === 'permission') { const resolve = this.asks.get(c.request_id); this.asks.delete(c.request_id); if (resolve) resolve({ allow: c.allow, note: c.note }); }
     }
 
-    openSide(id) {
+    openSide(id, helper) {
         const seed = this.recent.length ? `Recent conversation in the main session:\n${this.recent.join('\n')}` : '';
-        const side = new this.constructor(this.agent, { ...this.config, side: { id, parent: this.id, ref: this.engineRef, seed } });
+        const side = new this.constructor(this.agent, { ...this.config, side: { id, parent: this.id, ref: this.engineRef, seed, helper: helper || null } });
         sessions.set(id, side);
-        log(`${this.agent}: side chat ${id} opening`);
-        side.start().catch((err) => side.failed(err));
+        log(`${this.agent}: ${helper ? 'helper' : 'side chat'} ${id} opening`);
+        side.start().then(() => { if (helper && !side.stopped) side.turn(helper, this.agent); }).catch((err) => side.failed(err));
+    }
+
+    toParent(text) {
+        const parent = sessions.get(this.parent);
+        if (parent && !parent.stopped) parent.turn(text, 'helper');
     }
 
     async closeSide() {
+        if (this.helper && !this.answered) { this.answered = true; this.toParent(`Your helper ${this.id} was closed before it answered "${clip(this.helper, 300)}".`); }
         this.stopped = true;
         try { this.close(); } catch { /* already closed */ }
         sessions.delete(this.id);
         await hub(`/host/sessions/${encodeURIComponent(this.id)}/gone`, 'POST', {}).catch(() => {});
-        log(`${this.agent}: side chat ${this.id} closed`);
+        log(`${this.agent}: ${this.helper ? 'helper' : 'side chat'} ${this.id} closed`);
     }
 
     failed(err) {
@@ -251,6 +293,7 @@ class HostedSession {
         if (this.side) {
             log(`${this.id}: ${err.message}`);
             this.send({ kind: 'error', text: `Side chat ended: ${clip(err.message, 400)}` });
+            if (this.helper && !this.answered) { this.answered = true; this.toParent(`Your helper ${this.id} failed: ${clip(err.message, 400)}`); }
             this.setState('error');
             this.stopped = true;
             try { this.close(); } catch { /* already closed */ }
@@ -309,7 +352,7 @@ class ClaudeSession extends HostedSession {
 
     sendTurn(text) {
         // A forked conversation keeps its recorded system prompt, so the side-chat rule goes in the first message.
-        if (this.side && !this.seeded) { this.seeded = true; text = `${SIDE_PROMPT}\n\n${text}`; }
+        if (this.side && !this.seeded) { this.seeded = true; text = `${this.sidePrompt()}\n\n${text}`; }
         this.turns.push(text);
     }
     interrupt() { return this.query?.interrupt(); }
@@ -449,7 +492,7 @@ class CodexSession extends HostedSession {
         if (limits?.rateLimits) this.limits(limits.rateLimits);
         const params = { cwd: agentFolder(this.agent), ...this.policy(), ...(this.config.model ? { model: this.config.model } : {}) };
         let thread = null;
-        if (this.side) thread = await this.rpc('thread/fork', { threadId: this.config.side.ref, cwd: agentFolder(this.agent), approvalPolicy: 'never', sandbox: 'read-only', ephemeral: true, excludeTurns: true, developerInstructions: SIDE_PROMPT });
+        if (this.side) thread = await this.rpc('thread/fork', { threadId: this.config.side.ref, cwd: agentFolder(this.agent), approvalPolicy: 'never', sandbox: 'read-only', ephemeral: true, excludeTurns: true, developerInstructions: this.sidePrompt() });
         else if (this.engineRef) thread = await this.rpc('thread/resume', { threadId: this.engineRef, ...params }).catch((err) => { log(`${this.agent}: resume failed (${err.message}); starting a new thread`); return null; });
         if (!thread) thread = await this.rpc('thread/start', params);
         this.threadId = thread.thread?.id;
@@ -604,9 +647,23 @@ const ACP_PROFILES = {
             return [process.execPath, path.join(root, '@github', 'copilot', 'npm-loader.js'), '--acp'];
         },
         usage: 'cumulative', inputIncludesCached: true,
+        // Copilot keeps no quota reading anywhere crewroom may look (that would take the GitHub sign-in); its own session
+        // log does count the premium requests the session has used, in its latest session.usage_checkpoint.
+        premiumRequests: (sessionId) => {
+            if (!sessionId || !/^[\w-]+$/.test(sessionId)) return null;
+            const file = path.join(home, '.copilot', 'session-state', sessionId, 'events.jsonl');
+            try {
+                const size = fsSync.statSync(file).size, len = Math.min(size, 512 * 1024), buf = Buffer.alloc(len);
+                const fd = fsSync.openSync(file, 'r');
+                try { fsSync.readSync(fd, buf, 0, len, size - len); } finally { fsSync.closeSync(fd); }
+                const line = buf.toString('utf8').split('\n').reverse().find((l) => l.includes('"session.usage_checkpoint"'));
+                const n = line ? JSON.parse(line).data?.totalPremiumRequests : null;
+                return Number.isFinite(n) ? n : null;
+            } catch { return null; }
+        },
     },
 };
-const QUIET_ACP = /\b(send_message|read_messages|list_rooms|search_notes|read_note|list_skills|get_skill|list_tasks|done_task|ask_to_push|ask_to_try)\b/;
+const QUIET_ACP = /\b(send_message|read_messages|list_rooms|search_notes|read_note|list_skills|get_skill|list_tasks|done_task|ask_to_push|ask_to_try|start_helper)\b/;
 class AcpSession extends HostedSession {
     constructor(agent, config) {
         super(agent, config, config.engine);
@@ -698,7 +755,7 @@ class AcpSession extends HostedSession {
 
     sendTurn(text) {
         // ACP has no fork: a side chat is a new session that starts from a short summary of the main one.
-        if (this.side && !this.seeded) { this.seeded = true; text = `${SIDE_PROMPT}\n\n${this.config.side.seed || ''}\n\nThe user's question:\n${text}`; }
+        if (this.side && !this.seeded) { this.seeded = true; text = `${this.sidePrompt()}\n\n${this.config.side.seed || ''}\n\n${this.helper ? 'The question' : "The user's question"}:\n${text}`; }
         this.queue.push(text);
         this.pump();
     }
@@ -707,6 +764,8 @@ class AcpSession extends HostedSession {
         this.busy = true;
         const text = this.queue.shift();
         const started = Date.now();
+        const nudge = text === SIDE_NUDGE, textsBefore = this.turnTexts.length;
+        this.refusedTurn = false;
         try {
             const prompt = () => this.rpc('session/prompt', { sessionId: this.engineRef, prompt: [{ type: 'text', text }] });
             // A loaded session the engine can no longer find (its store moved or was cleared): start fresh, once.
@@ -719,6 +778,11 @@ class AcpSession extends HostedSession {
             });
             this.flushText();
             this.send({ kind: 'turn_end', outcome: r?.stopReason || 'end_turn', ms: Date.now() - started, usage: this.usage(r?.usage) });
+            const premium = this.profile.premiumRequests?.(this.engineRef);
+            if (premium != null && !this.side) this.send({ kind: 'limits', premium_requests: premium });
+            // An engine refused a shell command in a read-only chat can end the turn silently (agy lists folders with ls):
+            // once per question, tell it why and let it answer with its file tools.
+            if (this.side && this.refusedTurn && !nudge && this.turnTexts.length === textsBefore) this.turn(SIDE_NUDGE, 'crewroom');
         } catch (err) {
             this.flushText();
             this.send({ kind: 'error', text: clip(err.message, 600) });
@@ -780,7 +844,7 @@ class AcpSession extends HostedSession {
         const answer = (allow) => this.reply(msg.id, { outcome: { outcome: 'selected', optionId: pick(allow).optionId } });
         const what = `${full.title || ''} ${JSON.stringify(full.rawInput || {})}`;
         (this.permissionChecked ||= new Set()).add(tc.toolCallId);
-        if (this.side && !['read', 'search', 'fetch', 'think'].includes(full.kind)) { this.send({ kind: 'error', text: `Refused ${full.kind || 'a tool'} in a side chat: it only reads.` }); return answer(false); }
+        if (this.side && !['read', 'search', 'fetch', 'think'].includes(full.kind)) { this.refusedTurn = true; this.send({ kind: 'error', text: `Refused ${full.kind || 'a tool'} in a side chat: it only reads.` }); return answer(false); }
         if (full.kind === 'execute' && PUSH_COMMAND.test(what)) { this.send({ kind: 'error', text: 'Refused a git push: crewroom agents use ask_to_push.' }); return answer(false); }
         if (full.kind === 'edit') {
             const held = await this.heldPaths(AcpSession.paths(full).map((p) => ({ path: p })));
@@ -794,7 +858,9 @@ class AcpSession extends HostedSession {
 for (const name of Object.keys(ACP_PROFILES)) ACP_PROFILES[name].Engine = AcpSession;
 
 // Side chats: what they are told, and (Claude) the only tools they get.
-const SIDE_PROMPT = 'This is a side chat the user opened beside your main session. Answer questions and look things up, but change nothing: do not edit files, run commands that change anything, post to crewroom or push. The main session carries on separately.';
+const SIDE_PROMPT = 'This is a side chat the user opened beside your main session. Answer questions and look things up, but change nothing: do not edit files, run commands that change anything, post to crewroom or push. Shell commands are off here, even read-only ones like ls or cat: use your file reading, listing and search tools. The main session carries on separately.';
+const HELPER_PROMPT = 'You are a helper your main session started to answer one question. Look things up and answer it fully in your reply: your final reply goes back to the main session as it is, and the helper closes when this turn ends, so do the looking yourself within this turn: no subagents or background tasks. Change nothing: do not edit files, run commands that change anything, post to crewroom or push. Shell commands are off here, even read-only ones like ls or cat: use your file reading, listing and search tools.';
+const SIDE_NUDGE = 'That command was refused: this chat is read-only and runs no shell commands at all. Answer with your file reading, listing and search tools instead, and reply in text.';
 const SIDE_TOOLS = /^(Read|Grep|Glob|LS|NotebookRead|WebSearch|WebFetch|TodoWrite|ToolSearch)$/;
 
 const ENGINES = { claude: ClaudeSession, codex: CodexSession, antigravity: AcpSession, cursor: AcpSession, copilot: AcpSession };
@@ -806,6 +872,7 @@ async function main() {
         if (!config?.engine) continue;
         const Engine = ENGINES[config.engine];
         if (!Engine) { log(`${agent}: engine "${config.engine}" is not supported yet`); continue; }
+        await guardPushes(agent, agentFolder(agent)).catch((err) => log(`${agent}: push guard: ${err.message}`));
         const session = new Engine(agent, config);
         sessions.set(session.id, session);
         session.start().catch((err) => session.failed(err));

@@ -846,6 +846,24 @@ app.post('/sessions/:id/side', requireOwner, async (req, res) => {
     toHost({ type: 'side', session: row.id, id });
     res.json({ queued: true, id });
 });
+// A hosted agent starting a helper: a read-only fork of its own session that answers one question and hands the
+// answer back as the agent's next input. Only with the agent's token (hosted agents always have one), at most
+// MAX_HELPERS open per agent, never from a side chat or helper (those have no crewroom tools).
+const MAX_HELPERS = 2;
+app.post('/helpers', async (req, res) => {
+    const agent = req.tokenAgent;
+    if (!agent) return res.status(403).json({ error: 'helpers are for hosted agents, and the request carried no agent token' });
+    const question = String(req.body?.question || '').trim();
+    if (!question) return res.status(400).json({ error: 'question is required' });
+    const row = await get('SELECT * FROM sessions WHERE agent = ? AND parent IS NULL ORDER BY updated DESC LIMIT 1', [agent]).catch(() => null);
+    if (!row?.engine_ref) return res.status(409).json({ error: `${agent} has no hosted session to fork yet` });
+    const open = await get("SELECT COUNT(*) AS n FROM sessions WHERE parent = ? AND id LIKE '%~help%'", [row.id]).catch(() => ({ n: 0 }));
+    if (open.n >= MAX_HELPERS) return res.status(429).json({ error: `${agent} already has ${open.n} helpers open (at most ${MAX_HELPERS}); wait for an answer first` });
+    const id = `${row.id}~help${Date.now().toString(36)}`;
+    toHost({ type: 'helper', session: row.id, id, question: question.slice(0, 4000) });
+    hubLog(`${agent} started helper ${id}`);
+    res.json({ queued: true, id });
+});
 app.post('/sessions/:id/close', requireOwner, async (req, res) => {
     const row = await get('SELECT parent FROM sessions WHERE id = ?', [req.params.id]).catch(() => null);
     if (!row?.parent) return res.status(400).json({ error: 'only side chats can be closed here' });

@@ -217,8 +217,22 @@ The page's right panel has three tabs:
 **Side chat** on a hosted session opens a read-only fork beside it, nested under it in the sidebar: Claude forks the
 conversation, Codex forks the thread (read-only sandbox, not saved), and ACP engines start a new session from a short
 summary. A side chat holds no token or locks, can't post to rooms or push, and is refused any edit or command;
-**Send to main** passes its last answer to the main session, and **Close** ends it. Plan limits per engine (from
-Claude and Codex) show in the sidebar.
+**Send to main** passes its last answer to the main session, and **Close** ends it. Plan limits per engine show in the
+sidebar: Claude and Codex usage windows, and for Copilot the premium requests the session has used (it reports no
+quota).
+
+**Helpers.** A hosted agent can call `start_helper` with one question: crewroom opens a read-only fork of its session
+(the same limits as a side chat, shown nested as "helper"), the helper answers, its answer arrives as the agent's next
+message, and the helper closes. At most 2 open per agent; only requests carrying the agent's token are accepted.
+ACP engines (Copilot at least) see a new crewroom tool only in a new session, not in one they load.
+
+**Push guard.** For each hosted agent whose folder is a git worktree, the host sets `core.hooksPath` in that
+worktree's own config (`extensions.worktreeConfig`) to `data/push-guard`, whose `pre-push` refuses every push,
+explicit URLs included. Your own worktree of the same repository is untouched. It sits behind the engine-level
+refusal of `git push` commands, which also covers `--no-verify`.
+
+**App window.** `scripts\crewroom-app.cmd` starts the hub if needed and opens the page as an Edge app window;
+`scripts\add-start-menu.ps1` adds a "Crewroom" Start menu shortcut to it.
 
 Close any app window you had open for that agent: the hub hands a hosted agent's messages only to the host, and the
 app's crewroom hook steps aside for it.

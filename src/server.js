@@ -200,6 +200,20 @@ tools.push({
         return `Task #${r.id} marked ${r.status}.`;
     },
 });
+// Helpers, for hosted agents only (their MCP server gets an agent token; outside apps have no session to fork).
+if (process.env.CREWROOM_AGENT_TOKEN && settings().agents?.[AGENT_ID]?.host?.engine) {
+    tools.push({
+        name: 'start_helper',
+        description: 'Start a helper: a read-only copy of this conversation that looks into one question while you carry on. ' +
+            'It can read files and search, but changes nothing. Its answer arrives as your next message, then it closes. ' +
+            'At most 2 open at once. Use it for research that would cost you a long detour; do small lookups yourself.',
+        inputSchema: { type: 'object', properties: { question: { type: 'string', description: 'what to find out, with enough detail to answer it alone' } }, required: ['question'] },
+        run: async ({ question }) => {
+            const r = await hub('/helpers', { method: 'POST', body: JSON.stringify({ question }) });
+            return `Helper ${r.id} started. Its answer will arrive as your next message; carry on meanwhile.`;
+        },
+    });
+}
 // Trying a build before committing, for developers, when agents.json "project" has "try_path".
 if ((settings().agents?.[AGENT_ID] || {}).developer && settings().project?.try_path) {
     tools.push({
