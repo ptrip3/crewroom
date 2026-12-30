@@ -649,12 +649,16 @@ app.post('/tasks/:id/reassign', async (req, res) => {
 
 // Projects made on the page. New project makes a git repository with one worktree per agent (the lead works in
 // main, everyone else on a branch of their own name), a room, and the agents' entries in projects.json; the host
-// then starts the hosted ones. Only the owner, and only into a folder that does not exist yet.
+// then starts the hosted ones. Only the owner, and only into a folder that does not exist yet. With repo set it
+// uses a repository that already exists instead: every agent, the lead too, gets a worktree on a new branch of its
+// own name from the repo's current commit, so the owner's checkout and its branches are never touched; the lead
+// merges into its branch and the owner merges that into main. A room that exists and no project owns is taken over.
 const ENGINE_NAMES = ['claude', 'codex', 'cursor', 'antigravity', 'copilot'];
 const projectsDir = () => path.resolve(settings().projects_dir || path.dirname(APP));
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
 const LEAD_ROLE = 'Lead. Turns the owner\'s requests into tasks and spreads them across the team (assign_task, listing the files each touches), answers questions, and merges finished branches into main (git merge <branch> in your folder) once they work. Agents never push.';
 const DEV_ROLE = 'Developer. Works on the tasks the lead assigns, in your own folder on your own branch; commit there when a task is finished and say so with done_task. Agents never push.';
+const LEAD_ROLE_REPO = (branch) => `Lead. Turns the owner's requests into tasks and spreads them across the team (assign_task, listing the files each touches), answers questions, and merges finished branches into your own branch ${branch} (git merge <branch> in your folder) once they work. The owner merges ${branch} into main. Agents never push.`;
 const QA_ROLE = 'Reviewer. Checks each finished branch before the lead merges it: it runs, it does what the task asked, nothing else broke. Report findings to the lead and the developer.';
 const gitRun = (cwd, args) => new Promise((resolve, reject) => {
     require('child_process').execFile('git', args, { cwd, encoding: 'utf8', windowsHide: true, timeout: 60000 },
@@ -688,29 +692,51 @@ app.post('/projects', requireOwner, async (req, res) => {
     const projects = readProjects();
     if (projects[id]) return res.status(409).json({ error: `there is already a project "${id}"` });
     if (fs.existsSync(dir)) return res.status(409).json({ error: `${dir} already exists; pick a new folder` });
+    if (Object.values(projects).some((p) => (p.room || '') === id)) return res.status(409).json({ error: `the room "${id}" belongs to another project` });
+    // An existing repository: its top folder, and none of the agents' branches may exist in it yet.
+    let repo = null;
+    if (String(body.repo || '').trim()) {
+        const asked = path.resolve(String(body.repo).trim());
+        if (!fs.existsSync(asked)) return res.status(400).json({ error: `${asked} does not exist` });
+        try { repo = path.resolve((await gitRun(asked, ['rev-parse', '--show-toplevel'])).trim()); } catch { return res.status(400).json({ error: `${asked} is not a git repository` }); }
+        try { await gitRun(repo, ['rev-parse', '--verify', 'HEAD']); } catch { return res.status(400).json({ error: `${repo} has no commits yet` }); }
+        const inside = path.relative(repo, dir);
+        if (!inside.startsWith('..') && !path.isAbsolute(inside)) return res.status(400).json({ error: 'pick a folder outside the repository for the worktrees' });
+        for (const a of agents) {
+            const taken = await gitRun(repo, ['branch', '--list', a.short]).catch(() => '');
+            if (taken.trim()) return res.status(409).json({ error: `the repository already has a branch "${a.short}"; rename that agent` });
+        }
+    }
     if (creatingProject) return res.status(409).json({ error: 'another project is being created; try again in a moment' });
     creatingProject = true;
     let made = false;
+    const worktrees = [];
     try {
-        if (await get('SELECT 1 FROM rooms WHERE room_id = ? UNION SELECT 1 FROM messages WHERE room_id = ?', [id, id])) throw Object.assign(new Error(`a room "${id}" already exists`), { status: 409 });
-        const mainDir = path.join(dir, 'main');
-        fs.mkdirSync(mainDir, { recursive: true });
-        made = true;
-        await gitRun(mainDir, ['init', '-b', 'main']);
+        const roomExists = await get('SELECT 1 FROM rooms WHERE room_id = ? UNION SELECT 1 FROM messages WHERE room_id = ?', [id, id]);
         const about = String(body.description || '').trim();
-        fs.writeFileSync(path.join(mainDir, 'README.md'), `# ${name}\n${about ? `\n${about}\n` : ''}`);
-        await gitRun(mainDir, ['add', 'README.md']);
-        await gitRun(mainDir, ['commit', '-m', `Start ${name}`]);
-        const entry = { name, dir: dir.replace(/\\/g, '/'), room: id, description: about || null, created: new Date().toISOString(), agents: {} };
+        const mainDir = repo ? null : path.join(dir, 'main');
+        fs.mkdirSync(mainDir || dir, { recursive: true });
+        made = true;
+        let base = null;
+        if (repo) {
+            base = (await gitRun(repo, ['rev-parse', 'HEAD'])).trim();
+        } else {
+            await gitRun(mainDir, ['init', '-b', 'main']);
+            fs.writeFileSync(path.join(mainDir, 'README.md'), `# ${name}\n${about ? `\n${about}\n` : ''}`);
+            await gitRun(mainDir, ['add', 'README.md']);
+            await gitRun(mainDir, ['commit', '-m', `Start ${name}`]);
+        }
+        const entry = { name, dir: dir.replace(/\\/g, '/'), room: id, description: about || null, ...(repo ? { repo: repo.replace(/\\/g, '/') } : {}), created: new Date().toISOString(), agents: {} };
         for (const a of agents) {
             let folder = mainDir;
-            if (!a.lead) {
+            if (repo || !a.lead) {
                 folder = path.join(dir, a.short);
-                await gitRun(mainDir, ['worktree', 'add', '-b', a.short, folder]);
+                await gitRun(repo || mainDir, ['worktree', 'add', '-b', a.short, folder, ...(base ? [base] : [])]);
+                worktrees.push({ short: a.short, folder });
             }
-            const role = a.role || (a.lead ? LEAD_ROLE : /^(qa|qe|review)/.test(a.short) ? QA_ROLE : DEV_ROLE);
+            const role = a.role || (a.lead ? (repo ? LEAD_ROLE_REPO(a.short) : LEAD_ROLE) : /^(qa|qe|review)/.test(a.short) ? QA_ROLE : DEV_ROLE);
             entry.agents[a.short] = {
-                role, branch: a.lead ? 'main' : a.short, folder: folder.replace(/\\/g, '/'),
+                role, branch: a.lead && !repo ? 'main' : a.short, folder: folder.replace(/\\/g, '/'),
                 ...(a.lead ? { can_assign: true } : { developer: !/^(qa|qe|review)/.test(a.short) }),
                 host: { engine: a.engine, ...(a.model ? { model: a.model } : {}), ...(a.engine === 'claude' ? { permission_mode: 'bypassPermissions' } : {}) },
             };
@@ -718,17 +744,22 @@ app.post('/projects', requireOwner, async (req, res) => {
         const all = readProjects();
         all[id] = entry;
         fs.writeFileSync(PROJECTS_FILE, JSON.stringify({ projects: all }, null, 4) + '\n');
-        await run('INSERT INTO rooms (room_id, name) VALUES (?, ?)', [id, name]);
+        if (!roomExists) await run('INSERT INTO rooms (room_id, name) VALUES (?, ?)', [id, name]);
         made = false;
+        worktrees.length = 0;
         const lead = agents.find((a) => a.lead).short;
-        await postAs('hub', id, `Project ${name} is set up in ${entry.dir}: ${agents.map((a) => `${a.short} (${a.engine}, ${a.lead ? 'main' : `branch ${a.short}`})`).join(', ')}. ` +
+        await postAs('hub', id, `Project ${name} is set up in ${entry.dir}${repo ? ` as worktrees of ${entry.repo} (from ${base.slice(0, 7)}; your checkout is untouched)` : ''}: ${agents.map((a) => `${a.short} (${a.engine}, ${a.lead && !repo ? 'main' : `branch ${a.short}`})`).join(', ')}. ` +
             `${owner()}: start with "${lead}: <what you want built>" here. Each agent is addressed by its name in this room.`);
         hubLog(`project ${id} created in ${entry.dir} with ${agents.map((a) => a.short).join(', ')}`);
         if (hostChild) toHost({ type: 'reload' }); else startHost();
         res.json({ id, room: id, dir: entry.dir, agents: Object.keys(entry.agents) });
     } catch (err) {
         hubLog(`project ${id} not created: ${err.message}`);
-        // Only what this request made: the folder did not exist before it.
+        // Only what this request made: the folder did not exist before it, nor did the branches.
+        for (const w of worktrees.reverse()) {
+            await gitRun(repo, ['worktree', 'remove', '--force', w.folder]).catch(() => {});
+            await gitRun(repo, ['branch', '-D', w.short]).catch(() => {});
+        }
         if (made) try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* left for the owner */ }
         res.status(err.status || 500).json({ error: err.message });
     } finally { creatingProject = false; }

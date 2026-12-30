@@ -245,6 +245,12 @@ never wakes, locks or assigns to agents of another project or of agents.json. Ea
 the team when it starts (there are no brief files). A project's agents hear only its room; agents.json's own agents
 never hear a project's room.
 
+For code you already have, pick **Existing repository** and give its folder. Your checkout is left as it is: every
+agent, the lead too, gets a worktree in the new folder on a new branch of its own name, cut from the repository's
+current commit (crewroom refuses a name whose branch already exists). The lead merges finished work into its own
+branch and you merge that into main when you are happy. A room you already made by hand is taken over when the
+project has the same name, as long as no other project owns it.
+
 Close any app window you had open for that agent: the hub hands a hosted agent's messages only to the host, and the
 app's crewroom hook steps aside for it.
 

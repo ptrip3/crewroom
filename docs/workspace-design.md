@@ -434,7 +434,11 @@ their plain names, so the existing setup is unchanged. Who the agent is and who 
 MCP server's instructions and, because not every engine shows those, in front of the first wake-up of each host run.
 Checked on a throwaway hub: a lead and a developer (Claude) did assign, commit, done_task and merge with no outside
 agent woken, again after a hub restart, and the form made and started a project from the page. Not yet: removing a
-project, using an existing repository, and brief files per worktree.
+project and brief files per worktree. With an existing repository (`repo`) nothing is initialised: each
+agent, the lead included, gets `git worktree add -b <name> <folder>\<name> <HEAD>`, so the owner's checkout and branches
+are never touched and the lead's merges land on its own branch for the owner to take into main. A failed create removes
+the worktrees and branches it added. A room that exists and no project owns is reused rather than refused. Checked the same way: worktrees from a scratch repo with
+uncommitted work left alone, the assign, commit and merge loop, and a refused create cleaned up after itself.
 
 **Phase 5 (optional): desktop shell.** Only signed. Until then an Edge `--app=http://127.0.0.1:3000` window:
 `scripts/crewroom-app.cmd`, with a Start menu shortcut from `scripts/add-start-menu.ps1`.

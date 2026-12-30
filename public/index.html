@@ -138,6 +138,8 @@
         #project-form input[type=text], #project-form textarea, #project-form select { width: 100%; box-sizing: border-box; }
         #project-form select { background: #1E1E1E; color: #E0E0E0; border: 1px solid #333; padding: 7px; border-radius: 4px; font: inherit; }
         .agent-row { display: grid; grid-template-columns: 1.1fr 1fr 1fr auto auto; gap: 6px; align-items: center; margin-bottom: 6px; }
+        .repo-choice { display: flex; gap: 16px; font-size: 0.9em; }
+        .repo-choice label { display: inline; margin: 0; color: #E0E0E0; font-size: 1em; }
         .agent-row .lead { font-size: 0.82em; color: #999; white-space: nowrap; }
         .agent-row button { padding: 4px 8px; }
         #project-error { color: #E57373; font-size: 0.9em; min-height: 1.2em; margin-top: 8px; white-space: pre-wrap; }
@@ -262,7 +264,16 @@
             <input type="text" id="project-name" placeholder="e.g. Space game" autocomplete="off">
             <label for="project-about">What it is (optional; every agent is told)</label>
             <textarea id="project-about" rows="2" placeholder="One or two lines"></textarea>
-            <label for="project-folder">Folder (made new: main for the lead, then one worktree per agent)</label>
+            <label>Code</label>
+            <div class="repo-choice">
+                <label><input type="radio" name="project-source" id="project-source-new" checked> New repository</label>
+                <label><input type="radio" name="project-source" id="project-source-repo"> Existing repository</label>
+            </div>
+            <div id="project-repo-row" hidden>
+                <label for="project-repo">Repository folder (your checkout stays as it is; each agent gets a new branch of its own name)</label>
+                <input type="text" id="project-repo" placeholder="e.g. C:\Projects\my-app" autocomplete="off">
+            </div>
+            <label for="project-folder" id="project-folder-label">Folder (made new: main for the lead, then one worktree per agent)</label>
             <input type="text" id="project-folder" autocomplete="off">
             <label>Agents (names are how you address them in the room)</label>
             <div class="agent-row muted"><span>Name</span><span>Engine</span><span>Model (optional)</span><span>Lead</span><span></span></div>
@@ -985,6 +996,7 @@
         async function openProjectDialog() {
             try { projectsDir = (await api('/projects')).projects_dir || ''; } catch { /* keep the last one */ }
             $('project-name').value = ''; $('project-about').value = ''; $('project-error').textContent = '';
+            $('project-repo').value = ''; $('project-source-new').checked = true; showSource();
             folderEdited = false;
             $('project-folder').value = projectsDir ? `${projectsDir.replace(/[\\/]+$/, '')}\\` : '';
             $('project-agents').replaceChildren();
@@ -996,6 +1008,15 @@
         $('project-cancel').onclick = () => { $('project-dialog').hidden = true; };
         $('project-dialog').addEventListener('keydown', (e) => { if (e.key === 'Escape') $('project-dialog').hidden = true; });
         $('project-add-agent').onclick = () => addAgentRow();
+        function showSource() {
+            const existing = $('project-source-repo').checked;
+            $('project-repo-row').hidden = !existing;
+            $('project-folder-label').textContent = existing
+                ? 'Folder for the worktrees (made new, outside the repository: one per agent, the lead too)'
+                : 'Folder (made new: main for the lead, then one worktree per agent)';
+        }
+        $('project-source-new').onchange = showSource;
+        $('project-source-repo').onchange = () => { showSource(); $('project-repo').focus(); };
         $('project-folder').oninput = () => { folderEdited = true; };
         $('project-name').oninput = () => {
             if (folderEdited || !projectsDir) return;
@@ -1006,7 +1027,7 @@
             const agents = [...$('project-agents').children].map((row) => row.read()).filter((a) => a.name);
             button.disabled = true; button.textContent = 'Creating…'; $('project-error').textContent = '';
             try {
-                const made = await api('/projects', 'POST', { name: $('project-name').value.trim(), description: $('project-about').value.trim(), folder: $('project-folder').value.trim(), agents });
+                const made = await api('/projects', 'POST', { name: $('project-name').value.trim(), description: $('project-about').value.trim(), folder: $('project-folder').value.trim(), repo: $('project-source-repo').checked ? $('project-repo').value.trim() : '', agents });
                 $('project-dialog').hidden = true;
                 await showRooms();
                 openRoom(made.room, roomNames[made.room] || made.room);
