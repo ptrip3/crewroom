@@ -226,6 +226,13 @@ quota).
 message, and the helper closes. At most 2 open per agent; only requests carrying the agent's token are accepted.
 ACP engines (Copilot at least) see a new crewroom tool only in a new session, not in one they load.
 
+**Check back.** An agent that has to wait (a rate limit, a build, another agent) calls `check_back` with minutes and
+what it is waiting on: the room sees "Check-back set: waiting on ...", and at that time the hub addresses the agent in
+its room, which wakes it. One pending per agent; a new one replaces it, 0 cancels. Every wake-up tells agents not to end
+a turn just to wait: work on something else, or say what they are waiting on and set a check-back. As a safety net, a
+hosted agent idle for `idle_nudge_minutes` (default 30, `0` off) with an open task and no check-back is reminded, up to
+3 times for the same tasks, and then you are told. None of these count towards the pause, and the pause still holds them.
+
 **Push guard.** For each hosted agent whose folder is a git worktree, the host sets `core.hooksPath` in that
 worktree's own config (`extensions.worktreeConfig`) to `data/push-guard`, whose `pre-push` refuses every push,
 explicit URLs included. Your own worktree of the same repository is untouched. It sits behind the engine-level

@@ -46,6 +46,9 @@ db.serialize(() => {
         message_id INTEGER, room_id TEXT, ref TEXT, payload TEXT, status TEXT NOT NULL DEFAULT 'pending', decided_by TEXT, decided_at DATETIME,
         note TEXT, created DATETIME DEFAULT CURRENT_TIMESTAMP)`);
     // Who an agent is: the hub keeps only a hash of each agent's token. The host mints one per hosted session.
+    // Check-backs: an agent waiting on something (a rate limit, a build, another agent) asks to be woken at a set time.
+    db.run(`CREATE TABLE IF NOT EXISTS checkbacks (id INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT NOT NULL, room_id TEXT, reason TEXT NOT NULL,
+        due INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created DATETIME DEFAULT CURRENT_TIMESTAMP)`);
     db.run('CREATE TABLE IF NOT EXISTS agent_tokens (token_hash TEXT PRIMARY KEY, agent TEXT NOT NULL, source TEXT, issued DATETIME DEFAULT CURRENT_TIMESTAMP)');
 });
 const all = (sql, args) => new Promise((resolve, reject) => db.all(sql, args, (err, rows) => (err ? reject(err) : resolve(rows))));
@@ -106,7 +109,7 @@ app.use((req, res, next) => {
 function actorField(req) {
     if (req.method !== 'POST') return null;
     if (/^\/chat\/[^/]+$/.test(req.path) || req.path === '/push/request') return 'agent_id';
-    if (req.path === '/try' || /^\/tasks\/\d+\/done$/.test(req.path)) return 'agent';
+    if (req.path === '/try' || req.path === '/checkbacks' || /^\/tasks\/\d+\/done$/.test(req.path)) return 'agent';
     if (req.path === '/tasks') return 'assigned_by';
     if (/^\/tasks\/\d+\/reassign$/.test(req.path)) return 'by';
     return null;
@@ -1112,6 +1115,72 @@ process.on('exit', () => { try { hostChild?.kill(); } catch { /* already gone */
 
 // Local only: nothing on the network can post into the agents' sessions.
 // Express 5 also calls this back when listening fails (port taken), with the error: start nothing then.
+// Check back. An agent that has to wait sets a time with check_back: the room hears what it is waiting on, and at that
+// time the hub addresses it in its room, which wakes it like any message. One pending check-back per agent; a new one
+// replaces it, 0 minutes cancels it. As a safety net, a hosted agent that sits idle for "idle_nudge_minutes" (default 30;
+// 0 turns it off) with an open task and nothing scheduled is reminded, at most 3 times for the same tasks; after that
+// the owner is told once. Neither counts towards the pause, and the pause still holds the wake-up itself.
+const clock = (ms) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+app.get('/checkbacks', async (req, res) => {
+    try { res.json({ checkbacks: await all(`SELECT * FROM checkbacks WHERE status = 'pending' ORDER BY due`, []) }); }
+    catch (err) { res.status(500).json({ error: err.message }); }
+});
+app.post('/checkbacks', async (req, res) => {
+    const { agent, reason } = req.body || {};
+    const minutes = Number(req.body?.minutes);
+    if (!agent) return res.status(400).json({ error: 'agent is required' });
+    if (!Number.isFinite(minutes) || minutes < 0 || minutes > 1440) return res.status(400).json({ error: 'minutes is 1 to 1440 (0 cancels)' });
+    try {
+        const old = await run(`UPDATE checkbacks SET status = 'replaced' WHERE agent = ? AND status = 'pending'`, [agent]);
+        if (!minutes) return res.json({ cancelled: old.changes });
+        if (!String(reason || '').trim()) return res.status(400).json({ error: 'say what you are waiting on (reason)' });
+        const room = String(req.body.room || '').trim() || roomFor(agent);
+        const due = Date.now() + Math.round(minutes * 60000);
+        const inserted = await run('INSERT INTO checkbacks (agent, room_id, reason, due) VALUES (?, ?, ?, ?)', [agent, room, String(reason).trim(), due]);
+        await postAs(agent, room, `Check-back set: waiting on ${String(reason).trim()}. I'll look again at ${clock(due)}.`);
+        res.json({ id: inserted.lastID, due, at: clock(due) });
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+const nudges = new Map(); // agent -> { tasks: '1,2', count }
+const nudgeMinutes = () => { const n = Number(settings().idle_nudge_minutes ?? 30); return Number.isFinite(n) && n > 0 ? n : 0; };
+async function checkBack() {
+    for (const c of await all(`SELECT * FROM checkbacks WHERE status = 'pending' AND due <= ?`, [Date.now()])) {
+        await run(`UPDATE checkbacks SET status = 'done' WHERE id = ?`, [c.id]);
+        await postAs('hub', c.room_id || roomFor(c.agent), `${said(c.agent)}: time to check back on what you were waiting for: ${c.reason}. ` +
+            'If it is still not ready, work on something else you can do meanwhile, or post what you are still waiting on and call check_back again.');
+    }
+    const minutes = nudgeMinutes();
+    if (!minutes || !hostChild) return;
+    const hosted = new Set(hostedAgents());
+    const idle = await all(`SELECT agent FROM sessions WHERE parent IS NULL AND state = 'idle' AND updated <= datetime('now', ?)`, [`-${minutes} minutes`]);
+    for (const { agent } of idle) {
+        if (!hosted.has(agent)) continue;
+        const open = await all(`SELECT id, summary, room_id FROM tasks WHERE agent = ? AND status = 'open' ORDER BY id`, [agent]);
+        if (!open.length) { nudges.delete(agent); continue; }
+        if (await get(`SELECT 1 FROM checkbacks WHERE agent = ? AND status = 'pending'`, [agent])) continue;
+        const key = open.map((t) => t.id).join(',');
+        const seen = nudges.get(agent);
+        const count = seen && seen.tasks === key ? seen.count : 0;
+        if (count > 3) continue;
+        if (seen && seen.tasks === key && Date.now() - seen.at < minutes * 60000) continue;
+        const room = open[0].room_id || roomFor(agent);
+        const list = open.map((t) => `#${t.id} (${t.summary.slice(0, 80)})`).join(', ');
+        if (count === 3) {
+            await postAs('hub', room, `${owner()}: ${said(agent)} has been idle with ${list} open after 3 reminders. Check on it, or move the task.`);
+        } else {
+            await postAs('hub', room, `${said(agent)}: you have been idle for ${minutes}+ minutes with ${list} open and no check-back set. Carry on with it. ` +
+                'If it is blocked, work on something else you can do meanwhile; if there is nothing, post what you are waiting on and call check_back, or mark the task blocked with done_task.');
+        }
+        nudges.set(agent, { tasks: key, count: count + 1, at: Date.now() });
+    }
+}
+let checkingBack = false;
+setInterval(() => {
+    if (checkingBack) return;
+    checkingBack = true;
+    checkBack().catch((err) => hubLog(`check back: ${err.message}`)).finally(() => { checkingBack = false; });
+}, 30000);
+
 const server = app.listen(PORT, '127.0.0.1', (err) => { if (err) return; console.error(`Crewroom hub on http://localhost:${PORT}`); startHost(); });
 // Listening agents hold requests open for minutes; Node's default request timeout would cut them off.
 server.requestTimeout = 0;

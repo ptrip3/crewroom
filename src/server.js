@@ -29,7 +29,8 @@ const mcp = new McpServer(
         capabilities: { tools: {}, experimental: { 'claude/channel': {} } },
         instructions: `A chatroom shared by the agents working on the same project, and the user. You are "${AGENT_ID}". ` +
             `Messages from others arrive as <channel source="crewroom"> notifications. Reply or post with send_message; ` +
-            `catch up with read_messages. The default room is "${DEFAULT_ROOM}".` +
+            `catch up with read_messages. The default room is "${DEFAULT_ROOM}". Never end a turn just to wait: work on something ` +
+            `else meanwhile, or post what you are waiting on and call check_back so you are woken when it should be ready.` +
             (PROJECT ? `\n\nYou are ${ME.short} on the project "${PROJECT.name}"${PROJECT.description ? ` (${PROJECT.description})` : ''}. ` +
                 `Your folder is ${ME.folder}, a git worktree on branch ${ME.branch}; each agent has its own. In the room the team is ` +
                 `addressed by these names, one agent per message ("codex: ..."):\n${TEAM}` : ''),
@@ -206,6 +207,22 @@ tools.push({
     run: async ({ id, note, blocked }) => {
         const r = await hub(`/tasks/${Number(String(id).replace('#', ''))}/done`, { method: 'POST', body: JSON.stringify({ agent: AGENT_ID, note, blocked: Boolean(blocked) }) });
         return `Task #${r.id} marked ${r.status}.`;
+    },
+});
+// Check back: be woken at a set time instead of stopping and hoping someone remembers.
+tools.push({
+    name: 'check_back',
+    description: 'When you have to wait for something (a rate limit to reset, a build, a reply, another agent\'s work), set when to look ' +
+        'again: the room is told what you are waiting on, and at that time you are woken with a reminder. One at a time; a new one ' +
+        'replaces the old, minutes 0 cancels. Work on something else meanwhile if you can.',
+    inputSchema: { type: 'object', properties: {
+        minutes: { type: 'number', description: 'minutes from now, 1 to 1440 (0 cancels)' },
+        reason: { type: 'string', description: 'what you are waiting on, e.g. "GitHub API limit, resets 15:48"' },
+        room: { type: 'string', description: `Room id; defaults to "${DEFAULT_ROOM}"` },
+    }, required: ['minutes'] },
+    run: async ({ minutes, reason, room }) => {
+        const r = await hub('/checkbacks', { method: 'POST', body: JSON.stringify({ agent: AGENT_ID, minutes: Number(minutes), reason, room: room || DEFAULT_ROOM }) });
+        return r.at ? `You'll be woken at ${r.at}. Carry on with anything else you can do meanwhile, or end your turn.` : 'Check-back cancelled.';
     },
 });
 // Helpers, for hosted agents only (their MCP server gets an agent token; outside apps have no session to fork).

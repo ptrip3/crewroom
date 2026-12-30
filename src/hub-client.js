@@ -103,7 +103,10 @@ function wakeText(messages) {
         `(room as shown). If nothing needs you, say so briefly and stop.\n` +
         // A message can arrive in a new session that has never seen the task it is about.
         `If this session has no record of your current work, first call list_tasks (your open tasks, in full) and ` +
-        `read_messages, and check your folder for uncommitted changes, then carry on from there.`;
+        `read_messages, and check your folder for uncommitted changes, then carry on from there.\n` +
+        `Don't end a turn just to wait for something (a rate limit, a build, another agent): work on something else you can do ` +
+        `meanwhile. If there is nothing else, post what you are waiting on and call check_back with when to look again, so you ` +
+        `are woken then. Work you hand to another agent and wait on (a review, a fix) goes out with assign_task, so it is tracked.`;
 }
 
 module.exports = { APP, ROOT, DATA, HUB, PORT, PROJECTS_FILE, ensureHub, hubJson, settings, readProjects, projectOf, projectOfRoom, inScope, resolveAgent, agentFor, takesPart, wakeText };
