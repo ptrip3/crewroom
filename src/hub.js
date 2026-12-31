@@ -302,7 +302,8 @@ app.get('/agents', async (req, res) => {
         for (const row of rows) {
             const unread = await all('SELECT * FROM messages WHERE id > ? AND agent_id <> ?', [row.last_id, row.agent_id]);
             let waiting = 0;
-            for (const message of unread) if (await isFor(row.agent_id, message)) waiting++;
+            const isFor = await matcherFor(row.agent_id);
+            for (const message of unread) if (isFor(message)) waiting++;
             const busy = !listening.has(row.agent_id) && isWorking(row.agent_id);
             const open = (await get(`SELECT COUNT(*) AS n FROM tasks WHERE agent = ? AND status = 'open'`, [row.agent_id])).n;
             agents.push({ agent: row.agent_id, listening: listening.has(row.agent_id), working: busy, working_since: busy ? working.get(row.agent_id) : null, waiting, open_tasks: open });
@@ -805,22 +806,40 @@ function takeUnread(agent) {
 
 const words = (list) => new RegExp(`(^|[^a-z0-9-])@?(${list.map((w) => w.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})(?![a-z0-9-])`, 'i');
 const aliases = (agent) => { const a = (settings().agents || {})[agent] || {}; return [agent, ...(a.short ? [a.short] : []), ...(a.aliases || [])]; };
-async function isFor(agent, message) {
-    // A project's agents hear only its room; agents.json's own agents never hear a project's room.
-    if (!inScope(agent, message.room_id)) return false;
-    const text = message.content;
-    if (/(^|[^a-z0-9])(@all|@everyone|everyone|all agents)(?![a-z0-9])/i.test(text)) return true;
-    // A name counts only when the message is addressed to it: in the opening "name:" / "name, other:" /
-    // "name -" part, or as @name anywhere. A name used as an ordinary word ("QE passed", "the qa-dev
-    // branch") wakes nobody, since every wake-up costs that agent a whole turn.
-    const opening = (text.match(/^\s*([^\n:]{1,80}?)\s*(?::|\s-\s|\n)/) || [, ''])[1];
-    const mentions = (names) => words(names).test(opening) || new RegExp(`@(${names.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})(?![a-z0-9-])`, 'i').test(text);
-    if (mentions(aliases(agent))) return true;
-    if (!people().includes(message.agent_id)) return false;
-    // From the owner with no agent addressed: an instruction for everyone.
-    const known = (await all('SELECT agent_id FROM inbox', [])).filter((row) => inScope(row.agent_id, message.room_id)).flatMap((row) => aliases(row.agent_id));
-    return known.length === 0 || !mentions(known);
+// One matcher per agent per scan: the patterns are built once, not once per unread message, since a scan can cover
+// hundreds of messages an agent was never woken for (another project's room).
+const escape = (w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function nameTest(names) {
+    const opening = words(names);
+    const at = new RegExp(`@(${names.map(escape).join('|')})(?![a-z0-9-])`, 'i');
+    return (open, text) => opening.test(open) || at.test(text);
 }
+async function matcherFor(agent) {
+    const own = nameTest(aliases(agent));
+    const everyone = people();
+    const inbox = (await all('SELECT agent_id FROM inbox', [])).map((row) => row.agent_id);
+    const knownByRoom = new Map();
+    return (message) => {
+        // A project's agents hear only its room; agents.json's own agents never hear a project's room.
+        if (!inScope(agent, message.room_id)) return false;
+        const text = message.content;
+        if (/(^|[^a-z0-9])(@all|@everyone|everyone|all agents)(?![a-z0-9])/i.test(text)) return true;
+        // A name counts only when the message is addressed to it: in the opening "name:" / "name, other:" /
+        // "name -" part, or as @name anywhere. A name used as an ordinary word ("QE passed", "the qa-dev
+        // branch") wakes nobody, since every wake-up costs that agent a whole turn.
+        const opening = (text.match(/^\s*([^\n:]{1,80}?)\s*(?::|\s-\s|\n)/) || [, ''])[1];
+        if (own(opening, text)) return true;
+        if (!everyone.includes(message.agent_id)) return false;
+        // From the owner with no agent addressed: an instruction for everyone.
+        if (!knownByRoom.has(message.room_id)) {
+            const known = inbox.filter((id) => inScope(id, message.room_id)).flatMap((id) => aliases(id));
+            knownByRoom.set(message.room_id, known.length ? nameTest(known) : null);
+        }
+        const known = knownByRoom.get(message.room_id);
+        return !known || !known(opening, text);
+    };
+}
+async function isFor(agent, message) { return (await matcherFor(agent))(message); }
 
 // An agent's unread messages from everyone else, in every room. With ?wait=<seconds> it holds the
 // request open until a message meant for this agent arrives or the time runs out: that is how a
@@ -860,7 +879,8 @@ app.get('/inbox/:agentId', async (req, res) => {
             const place = await get('SELECT last_id FROM inbox WHERE agent_id = ?', [agent]);
             const unread = await all('SELECT * FROM messages WHERE id > ? AND agent_id <> ?', [place.last_id, agent]);
             let wanted = false;
-            for (const message of unread) if (await isFor(agent, message)) { wanted = true; break; }
+            const isFor = await matcherFor(agent);
+            for (const message of unread) if (isFor(message)) { wanted = true; break; }
             // The pause holds every automatic wake-up until the owner posts; the messages stay unread.
             if (wanted && !(await pauseState()).paused) {
                 const messages = await takeUnread(agent);

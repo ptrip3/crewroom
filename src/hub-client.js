@@ -46,7 +46,16 @@ const PROJECTS_FILE = path.join(ROOT, 'projects.json');
 function readProjects() {
     try { return JSON.parse(fs.readFileSync(PROJECTS_FILE, 'utf8')).projects || {}; } catch { return {}; }
 }
+// The hub asks for settings many times per message (every listener, every unread message), so the parsed result is
+// kept until either file changes on disk. Callers read it and must not change it.
+let cached = null;
 function settings() {
+    const stamp = [path.join(ROOT, 'agents.json'), PROJECTS_FILE].map((f) => { try { return fs.statSync(f).mtimeMs; } catch { return 0; } }).join('|');
+    if (cached && cached.stamp === stamp) return cached.value;
+    cached = { stamp, value: readSettings() };
+    return cached.value;
+}
+function readSettings() {
     const defaults = { roots: [], listen_seconds: 600, max_wakeups: 0, pause_after_messages: 30, pause_window_minutes: 20, agents: {} };
     let config;
     try { config = { ...defaults, ...JSON.parse(fs.readFileSync(path.join(ROOT, 'agents.json'), 'utf8')) }; } catch { config = defaults; }
