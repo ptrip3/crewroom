@@ -213,6 +213,15 @@ function hubLog(line) {
     try { require('fs').appendFileSync(path.join(DATA, 'hub.log'), `${new Date().toISOString()} ${line}\n`); } catch { /* logging must never break the hub */ }
 }
 
+// The hub usually runs detached with its console thrown away, so a crash would leave no trace: write it to hub.log.
+// An uncaught exception still ends the hub (its state can't be trusted), and the next MCP call starts a new one.
+// A stray rejected promise is only logged, so one bad request can't take the room down.
+process.on('uncaughtException', (err) => {
+    hubLog(`hub crashed (pid ${process.pid}): ${err && err.stack || err}`);
+    process.exit(1);
+});
+process.on('unhandledRejection', (err) => hubLog(`unhandled rejection (hub kept running): ${err && err.stack || err}`));
+
 function notifyDesktop(message) {
     if (people().includes(message.agent_id)) return;
     const body = message.content.length > 200 ? message.content.slice(0, 197) + '...' : message.content;
@@ -1201,7 +1210,7 @@ setInterval(() => {
     checkBack().catch((err) => hubLog(`check back: ${err.message}`)).finally(() => { checkingBack = false; });
 }, 30000);
 
-const server = app.listen(PORT, '127.0.0.1', (err) => { if (err) return; console.error(`Crewroom hub on http://localhost:${PORT}`); startHost(); });
+const server = app.listen(PORT, '127.0.0.1', (err) => { if (err) return; console.error(`Crewroom hub on http://localhost:${PORT}`); hubLog(`hub started (pid ${process.pid})`); startHost(); });
 // Listening agents hold requests open for minutes; Node's default request timeout would cut them off.
 server.requestTimeout = 0;
 server.headersTimeout = 0;
