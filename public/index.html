@@ -793,7 +793,7 @@
         };
         setInterval(checkLock, 15000);
 
-        // Plan limits per engine, from the latest limits each hosted session reported (Claude and Codex report them).
+        // Plan limits per engine, from the latest limits each hosted session reported (Claude and Codex report them; antigravity's come from its /usage command).
         function showLimits() {
             const byEngine = new Map();
             for (const s of sessionRows) if (s.limits && (!byEngine.has(s.engine) || (s.limits.at || 0) > (byEngine.get(s.engine).at || 0))) byEngine.set(s.engine, s.limits);
@@ -808,7 +808,7 @@
                 }
                 const five = pct(l.five_hour), week = pct(l.seven_day);
                 const high = Math.max(five ?? 0, week ?? 0) >= 90;
-                box.append(el('div', { className: 'limit-row' + (high ? ' high' : ''), title: 'Latest reading from a hosted session on this engine' },
+                box.append(el('div', { className: 'limit-row' + (high ? ' high' : ''), title: 'Latest reading from a hosted session on this engine' + (l.group ? ` (${l.group})` : '') + (l.note ? `\n${l.note}` : '') },
                     el('span', { className: 'grow', textContent: engine }), el('span', { textContent: `5h ${five ?? '?'}% · week ${week ?? '?'}%` })));
             }
             $('limits-section').hidden = !byEngine.size;

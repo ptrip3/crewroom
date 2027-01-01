@@ -637,6 +637,19 @@ const ACP_PROFILES = {
             return [path.join(home, '.gemini', 'bin', 'agy.exe'), 'acp', '--gemini-dir', dir];
         },
         usage: 'turn', inputIncludesCached: false,
+        // agy answers its read-only /usage command itself in print mode (no model turn, no tokens): per model group, the
+        // fraction left of a 5-hour and a weekly limit and when each resets. The reading is for the signed-in account,
+        // so all antigravity sessions share one, taken at most every 5 minutes.
+        quota: (agent, model) => agyQuota(agent).then((data) => {
+            const groups = data?.groups || [];
+            // The group that holds the session's model: Claude and GPT models have their own limits, Gemini the other.
+            const thirdParty = /^(claude|gpt)/i.test(model || '');
+            const group = groups.find((g) => /claude|gpt/i.test(g.name) === thirdParty) || groups[0];
+            if (!group) return null;
+            const win = (w) => { const b = (group.buckets || []).find((x) => x.window === w); if (!b || !Number.isFinite(b.remaining_fraction)) return null; const t = Date.parse(b.reset_time); return { utilization: 1 - b.remaining_fraction, resetsAt: t > 0 ? Math.round(t / 1000) : null }; };
+            const other = groups.filter((g) => g !== group).map((g) => `${g.name}: ${(g.buckets || []).map((b) => `${b.window} ${Math.round((1 - b.remaining_fraction) * 100)}%`).join(', ')} used`).join('; ');
+            return { five_hour: win('5h'), seven_day: win('weekly'), group: group.name, note: other || null };
+        }),
     },
     // Cursor CLI. Spawned as its bundled node + index.js (agent.cmd goes through PowerShell and breaks stdio).
     // --trust: the agent folder is trusted for this process; never --yolo. Reports no usage.
@@ -678,7 +691,23 @@ const ACP_PROFILES = {
         },
     },
 };
-const QUIET_ACP = /\b(send_message|read_messages|list_rooms|search_notes|read_note|list_skills|get_skill|list_tasks|done_task|ask_to_push|ask_to_try|start_helper)\b/;
+let agyReading = { at: 0, promise: null };
+function agyQuota(agent) {
+    if (agyReading.promise && Date.now() - agyReading.at < 5 * 60000) return agyReading.promise;
+    agyReading.at = Date.now();
+    const dir = path.join(DATA, 'agy', agent);
+    agyReading.promise = new Promise((resolve) => {
+        require('child_process').execFile(path.join(home, '.gemini', 'bin', 'agy.exe'), ['-p', '/usage', '--output-format', 'json'],
+            { cwd: dir, encoding: 'utf8', timeout: 60000, windowsHide: true, maxBuffer: 1024 * 1024 }, (err, out) => {
+                let data = null;
+                try { const j = JSON.parse(out); if (j.command?.name === 'usage') data = j.command.data; } catch { /* no reading this time */ }
+                if (!data) { log(`antigravity: no /usage reading (${err ? err.message : 'unexpected output'})`); agyReading.at = 0; }
+                resolve(data);
+            });
+    });
+    return agyReading.promise;
+}
+const QUIET_ACP =/\b(send_message|read_messages|list_rooms|search_notes|read_note|list_skills|get_skill|list_tasks|done_task|ask_to_push|ask_to_try|start_helper)\b/;
 class AcpSession extends HostedSession {
     constructor(agent, config) {
         super(agent, config, config.engine);
@@ -755,7 +784,14 @@ class AcpSession extends HostedSession {
         await this.register('idle', this.engineRef);
         this.setState('idle');
         log(`${this.agent}: ${this.engine} session ready (${resumed ? 'resumed' : 'new'} ${this.engineRef}${this.model ? `, ${this.model}` : ''})`);
+        this.readQuota();
         this.listen();
+    }
+
+    // Engines that can report plan limits (antigravity) do so after each turn and at start; never for a side chat.
+    readQuota() {
+        if (this.side || !this.profile.quota) return;
+        this.profile.quota(this.agent, this.model).then((l) => { if (l && (l.five_hour || l.seven_day)) this.send({ kind: 'limits', ...l }); }).catch(() => {});
     }
 
     async newSession() {
@@ -795,6 +831,7 @@ class AcpSession extends HostedSession {
             this.send({ kind: 'turn_end', outcome: r?.stopReason || 'end_turn', ms: Date.now() - started, usage: this.usage(r?.usage) });
             const premium = this.profile.premiumRequests?.(this.engineRef);
             if (premium != null && !this.side) this.send({ kind: 'limits', premium_requests: premium });
+            this.readQuota();
             // An engine refused a shell command in a read-only chat can end the turn silently (agy lists folders with ls):
             // once per question, tell it why and let it answer with its file tools.
             if (this.side && this.refusedTurn && !nudge && this.turnTexts.length === textsBefore) this.turn(SIDE_NUDGE, 'crewroom');
