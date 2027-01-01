@@ -618,7 +618,9 @@ class CodexSession extends HostedSession {
 // initialize → session/new (or session/load by stored id) → session/prompt per turn; session/cancel for Stop;
 // session/request_permission answered here after the lock and push checks (with no asks, the answer is Allow).
 const home = require('os').homedir();
-const newestDir = (dir) => { try { return fsSync.readdirSync(dir).filter((d) => fsSync.statSync(path.join(dir, d)).isDirectory()).sort().pop() || null; } catch { return null; } };
+// The newest version folder that holds every file given. The Cursor updater also leaves folders such as
+// pending-launchers beside the versions, which sort after them, so only dated names count.
+const newestDir = (dir, files = []) => { try { return fsSync.readdirSync(dir).filter((d) => /^\d{4}\.\d+\.\d+/.test(d) && files.every((f) => fsSync.existsSync(path.join(dir, d, f)))).sort().pop() || null; } catch { return null; } };
 const ACP_PROFILES = {
     // Antigravity CLI. Usage is per turn, input excluding the cached part. agy prefers its own global MCP list
     // (~/.gemini/config/mcp_config.json) to the session's, so a global crewroom entry would post under the wrong name
@@ -641,7 +643,7 @@ const ACP_PROFILES = {
     cursor: {
         command: () => {
             const base = path.join(process.env.LOCALAPPDATA || '', 'cursor-agent', 'versions');
-            const ver = newestDir(base);
+            const ver = newestDir(base, ['node.exe', 'index.js']);
             if (!ver) throw new Error(`Cursor CLI not found under ${base}; install it and run "agent login"`);
             return [path.join(base, ver, 'node.exe'), path.join(base, ver, 'index.js'), '--trust', 'acp'];
         },
